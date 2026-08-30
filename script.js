@@ -126,7 +126,7 @@ function animateCounters() {
       if (progress < 1) {
         requestAnimationFrame(step);
       } else {
-        el.textContent = original; // restore exact original text (e.g. "7yrs+")
+        el.textContent = original; // restore exact original text (e.g. "10yrs+")
       }
     }
     requestAnimationFrame(step);
