@@ -1,0 +1,133 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Staff are listed by hand in the console: staff/{uid} with a "role" field
+    function isStaff() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/staff/$(request.auth.uid));
+    }
+
+    function isManager() {
+      return isStaff()
+        && get(/databases/$(database)/documents/staff/$(request.auth.uid)).data.role == 'manager';
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function ownsBooking() {
+      return signedIn() && resource.data.customerUid == request.auth.uid;
+    }
+
+    function isDate(value) {
+      return value is string && value.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isTime(value) {
+      return value is string && value.matches('^[0-9]{2}:[0-9]{2}$');
+    }
+
+    function isShortText(value, max) {
+      return value is string && value.size() <= max;
+    }
+
+    function isPointsRequest(value) {
+      return value is int && value >= 0;
+    }
+
+    // Keep the field list in step with the booking written by js/booking.js
+    function validOnlineBooking(id) {
+      let b = request.resource.data;
+      return b.keys().hasOnly([
+          'bookingId', 'name', 'phone', 'email', 'package', 'date', 'time',
+          'timeEnd', 'windowSlots', 'riders', 'pricePerRider', 'total',
+          'paymentMethod', 'status', 'createdAt', 'customerUid', 'pointsRequested'
+        ])
+        && id.matches('^FP-[0-9]+$')
+        && b.bookingId == id
+        && isShortText(b.name, 100) && b.name.size() > 0
+        && b.phone is string && b.phone.matches('^[0-9]{10}$')
+        && isShortText(b.email, 200)
+        && isShortText(b.package, 100)
+        && isDate(b.date)
+        && isTime(b.time)
+        && isTime(b.timeEnd)
+        && b.windowSlots is list && b.windowSlots.size() >= 1 && b.windowSlots.size() <= 12
+        && b.riders is int && b.riders >= 1 && b.riders <= 12
+        && b.pricePerRider is int
+        && b.total is int
+        && b.paymentMethod == 'Pay at Venue'
+        && b.status == 'confirmed'
+        && isShortText(b.createdAt, 40)
+        && (!('customerUid' in b) || (signedIn() && b.customerUid == request.auth.uid))
+        && (!('pointsRequested' in b) || ('customerUid' in b && isPointsRequest(b.pointsRequested)));
+    }
+
+    function validOnlineSlot(id) {
+      let s = request.resource.data;
+      return s.keys().hasOnly(['date', 'time', 'duration', 'package', 'booked'])
+        && isDate(s.date)
+        && isTime(s.time)
+        && id == s.date + '_' + s.time
+        && s.duration is int && s.duration > 0 && s.duration <= 60
+        && isShortText(s.package, 100)
+        && s.booked == true;
+    }
+
+    match /staff/{uid} {
+      allow get: if isOwner(uid);
+      allow write: if false;
+    }
+
+    // "create" only applies when the slot is free, so the public cannot overwrite one
+    match /slots/{slotId} {
+      allow read: if true;
+      allow create: if isStaff() || validOnlineSlot(slotId);
+      allow update, delete: if isStaff();
+    }
+
+    match /blocks/{blockId} {
+      allow read: if true;
+      allow write: if isStaff();
+    }
+
+    match /bookings/{bookingId} {
+      allow get: if isStaff() || ownsBooking();
+      allow list: if isStaff() || ownsBooking();
+      allow create: if isStaff() || validOnlineBooking(bookingId);
+      // A paid booking is locked for everyone. Corrections go in the ledger.
+      allow update: if (isStaff() && resource.data.status != 'completed')
+        || (ownsBooking()
+          && resource.data.status in ['confirmed', 'arrived']
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pointsRequested'])
+          && isPointsRequest(request.resource.data.pointsRequested));
+      allow delete: if false;
+    }
+
+    match /loyalty/{uid} {
+      allow read: if isOwner(uid) || isStaff();
+      allow create, update: if isStaff();
+      allow delete: if false;
+
+      // Append only. Manual corrections need a manager and a reason.
+      match /ledger/{entryId} {
+        allow read: if isOwner(uid) || isStaff();
+        allow create: if isStaff()
+          && request.resource.data.by == request.auth.uid
+          && (request.resource.data.type in ['earn', 'redeem']
+            || (request.resource.data.type == 'adjust'
+              && isManager()
+              && request.resource.data.reason is string
+              && request.resource.data.reason.size() > 0));
+        allow update, delete: if false;
+      }
+    }
+  }
+}

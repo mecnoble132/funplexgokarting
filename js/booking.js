@@ -15,6 +15,10 @@ import {
   where
 } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
 
+import { normalizePhone } from './phone.js';
+import { escapeHtml } from './escape-html.js';
+import { initLoyalty, getQuote, renderLoyalty } from './loyalty.js';
+
 // ── EMAILJS CONFIG ───────────────────────────
 const EMAILJS_PUBLIC_KEY = "hESlrw39nl_rOm-tl";
 const EMAILJS_SERVICE_ID = "funplex";
@@ -379,12 +383,12 @@ $('step3-back').addEventListener('click', () => showStep(2));
 
 $('submit-btn').addEventListener('click', async () => {
   state.name = $('name').value.trim();
-  state.phone = $('phone').value.trim();
+  state.phone = normalizePhone($('phone').value);
   state.email = $('email').value.trim();
 
   // Validate
   if (!state.name) return showError('Please enter your full name.');
-  if (!state.phone || !/^\d{10}$/.test(state.phone.replace(/\s/g, '')))
+  if (!state.phone)
     return showError('Please enter a valid 10-digit phone number.');
   if (!state.email || !/\S+@\S+\.\S+/.test(state.email))
     return showError('Please enter a valid email address.');
@@ -397,6 +401,7 @@ $('submit-btn').addEventListener('click', async () => {
     const slotId = `${state.date}_${state.time}`;
     const total = state.price * state.riders;
     const bookingId = `FP-${Date.now()}`;
+    const quote = getQuote(total);
 
     // Use a Firestore transaction to atomically check + write
     // This prevents two users from booking the same slot simultaneously
@@ -437,15 +442,17 @@ $('submit-btn').addEventListener('click', async () => {
         total,
         paymentMethod: 'Pay at Venue',
         status: 'confirmed',
-        createdAt: new Date().toISOString()
+        createdAt: new Date().toISOString(),
+        ...(quote.uid && { customerUid: quote.uid }),
+        ...(quote.points && { pointsRequested: quote.points })
       });
     });
 
     // Send confirmation email via EmailJS
-    await sendConfirmationEmail(bookingId, total);
+    await sendConfirmationEmail(bookingId, quote);
 
     // Show success
-    showSuccessScreen(bookingId, total);
+    showSuccessScreen(bookingId, total, quote);
 
   } catch (err) {
     console.error(err);
@@ -462,7 +469,7 @@ $('submit-btn').addEventListener('click', async () => {
 
 // ── EMAIL CONFIRMATION ───────────────────────
 
-async function sendConfirmationEmail(bookingId, total) {
+async function sendConfirmationEmail(bookingId, quote) {
   try {
     const pkg = PACKAGES[state.package];
     await emailjs.send(
@@ -476,7 +483,7 @@ async function sendConfirmationEmail(bookingId, total) {
         date: formatDate(state.date),
         time: formatTime(state.time),
         riders: state.riders,
-        total: `₹${total}`
+        total: quote.points ? `₹${quote.due} (after ${quote.points} points)` : `₹${quote.due}`
       },
       EMAILJS_PUBLIC_KEY
     );
@@ -506,12 +513,17 @@ function updateSummary() {
   $('summary-riders').textContent = state.riders;
   $('summary-price-per').textContent = pkg ? `₹${pkg.price}` : '—';
 
-  if (pkg) {
-    const total = pkg.price * state.riders;
-    $('summary-total').textContent = `₹${total}`;
-  } else {
-    $('summary-total').textContent = '—';
-  }
+  const total = pkg ? pkg.price * state.riders : 0;
+  $('summary-total').textContent = pkg ? `₹${total}` : '—';
+
+  const quote = getQuote(total);
+  renderLoyalty();
+  $('summary-discount-row').hidden = !quote.discount;
+  $('summary-due-row').hidden = !quote.discount;
+  $('summary-earn-row').hidden = !quote.earn;
+  $('summary-discount').textContent = `−₹${quote.discount}`;
+  $('summary-due').textContent = `₹${quote.due}`;
+  $('summary-earn').textContent = quote.earn;
 }
 
 function formatDate(dateStr) {
@@ -521,7 +533,7 @@ function formatDate(dateStr) {
 
 // ── SUCCESS SCREEN ───────────────────────────
 
-function showSuccessScreen(bookingId, total) {
+function showSuccessScreen(bookingId, total, quote) {
   const pkg = PACKAGES[state.package];
   const timeLabel = state.timeEnd
     ? `${formatTime(state.time)} – ${formatTime(state.timeEnd)}`
@@ -529,17 +541,23 @@ function showSuccessScreen(bookingId, total) {
 
   $('success-details').innerHTML = `
     <div class="success-detail-row"><span>Booking ID</span><strong>${bookingId}</strong></div>
-    <div class="success-detail-row"><span>Name</span><strong>${state.name}</strong></div>
+    <div class="success-detail-row"><span>Name</span><strong>${escapeHtml(state.name)}</strong></div>
     <div class="success-detail-row"><span>Package</span><strong>${pkg.name}</strong></div>
     <div class="success-detail-row"><span>Date</span><strong>${formatDate(state.date)}</strong></div>
     <div class="success-detail-row"><span>Time</span><strong>${timeLabel}</strong></div>
     <div class="success-detail-row"><span>Karts / Riders</span><strong>${state.riders}</strong></div>
     <div class="success-detail-row total-row"><span>Total</span><strong>₹${total}</strong></div>
+    ${quote.discount ? `
+    <div class="success-detail-row"><span>Points discount</span><strong>−₹${quote.discount}</strong></div>
+    <div class="success-detail-row total-row"><span>Pay at venue</span><strong>₹${quote.due}</strong></div>` : ''}
+    ${quote.earn ? `
+    <div class="success-detail-row"><span>Points you'll earn after the ride</span><strong>${quote.earn}</strong></div>` : ''}
   `;
   showStep('success');
 }
 
 // ── INIT ──────────────────────────────────────
+initLoyalty(updateSummary);
 updateRidersUI();
 updateSummary();
 showStep(1);

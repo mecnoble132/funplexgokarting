@@ -969,3 +969,40 @@
   font-size: 1rem;
   flex-shrink: 0;
 }
+
+/* ── LOYALTY POINTS ───────────────────────── */
+.loyalty-box {
+  border: 1px solid rgba(0, 174, 239, 0.35);
+  padding: 16px 18px;
+  margin-bottom: 24px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.loyalty-box p { margin: 8px 0; }
+.loyalty-privacy { font-size: 0.8rem; color: var(--gray); }
+.loyalty-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--blue);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.loyalty-use { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.loyalty-use input { width: 18px; height: 18px; accent-color: var(--blue); }
+.loyalty-error { color: #ffcc00; }
+.loyalty-box[hidden], .loyalty-box [hidden], .summary-row[hidden] { display: none; }
+.my-points-link { text-align: center; margin: 0 0 24px; }
+.my-points-link a { color: var(--blue); }
+.my-points-link[hidden] { display: none; }
+
+/* ── MY POINTS PAGE ───────────────────────── */
+.points-balance { font-family: 'Bebas Neue', sans-serif; font-size: 3.5rem; line-height: 1.1; color: var(--blue); }
+.points-card { border: 1px solid rgba(0, 174, 239, 0.2); padding: 14px 16px; margin-bottom: 12px; line-height: 1.5; }
+.points-card button { margin-top: 10px; }
+.points-history { list-style: none; padding: 0; margin: 0; }
+.points-history li { display: flex; justify-content: space-between; gap: 16px; padding: 10px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.08); overflow-wrap: anywhere; }
+.points-history strong { white-space: nowrap; }
+#points-page h2 { margin: 28px 0 12px; }
+#points-page [hidden] { display: none; }

@@ -607,6 +607,7 @@ nav { position: relative; }
   .dashboard-wrap { padding: 32px 36px 80px; padding-top: 96px; }
   .dash-stats { grid-template-columns: repeat(4, 1fr); }
   .booking-card { grid-template-columns: 1fr auto; }
+  .booking-actions { flex-direction: column; align-self: start; }
   .booking-details { grid-template-columns: repeat(3, 1fr); }
   .admin-badge { display: block; }
 }
@@ -847,3 +848,18 @@ nav { position: relative; }
   align-self: flex-end;
 }
 .filter-clear-btn:hover { border-color: var(--blue); color: var(--white); }
+
+/* ── PAYMENT AND POINTS ───────────────────── */
+.badge-arrived { background: rgba(251,191,36,0.15); color: #fbbf24; }
+.badge-noshow { background: rgba(239,68,68,0.15); color: #ef4444; }
+.amount-due { grid-column: 1 / -1; }
+.amount-due .booking-detail-value { font-size: 1.5rem; color: var(--blue); }
+.booking-warning { color: #fbbf24; font-size: 0.85rem; margin-top: 8px; }
+.booking-warning:empty { display: none; }
+.pay-lines { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0 0 16px; }
+.pay-lines dt { color: var(--gray); }
+.pay-lines dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.pay-due-label { color: var(--gray); text-transform: uppercase; letter-spacing: 2px; font-size: 0.75rem; }
+.pay-due { font-family: 'Bebas Neue', sans-serif; font-size: 3.5rem; line-height: 1.1; color: var(--blue); }
+.pay-note { color: var(--gray); font-size: 0.85rem; margin-top: 8px; }
+#pay-modal .modal-footer { flex-wrap: wrap; }

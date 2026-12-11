@@ -112,6 +112,17 @@
 </div>
 
 <!-- RATES -->
+<!-- LOYALTY POINTS (shown only when LOYALTY_ENABLED is true) -->
+<section id="loyalty" hidden style="background: var(--mid); padding: 48px 20px; text-align: center;">
+  <p class="section-tag" style="justify-content: center;">FunPlex Points</p>
+  <h2 class="section-title">RIDE, EARN, <span class="accent">SAVE</span></h2>
+  <p class="section-sub" style="margin-left: auto; margin-right: auto;">Book on our website and sign in with Google. You earn 1 point for every ₹10 you pay at the track, and 100 points take ₹50 off a later ride (up to half the bill).</p>
+  <div style="display: flex; gap: 20px; justify-content: center; align-items: center; flex-wrap: wrap; margin-top: 20px;">
+    <a href="./booking.html" class="btn-primary">Book and Earn</a>
+    <a href="./points.html" class="btn-secondary">My Points</a>
+  </div>
+</section>
+
 <section id="rates">
   <div class="rates-intro">
     <h2 class="section-title">PRICING</h2>
@@ -375,5 +386,9 @@
 </a>
 
 <script src="script.js"></script>
+<script type="module">
+  import { LOYALTY_ENABLED } from './js/points.js';
+  document.getElementById('loyalty').hidden = !LOYALTY_ENABLED;
+</script>
 </body>
 </html>

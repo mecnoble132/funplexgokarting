@@ -66,6 +66,10 @@
 <section class="booking-section">
   <div class="booking-container">
 
+    <p class="my-points-link" id="my-points-link" hidden>
+      <a href="points.html"><i class="fa-solid fa-star"></i> Already booked? See your points or use them on your booking</a>
+    </p>
+
     <!-- STEP INDICATOR -->
     <div class="steps">
       <div class="step active" id="step-indicator-1">
@@ -185,6 +189,32 @@
     <div class="form-step hidden" id="step-3">
       <h2 class="form-step-title">Your Details</h2>
 
+      <!-- LOYALTY POINTS (shown by js/loyalty.js when enabled) -->
+      <div class="loyalty-box" id="loyalty-box" hidden>
+        <div class="summary-title"><i class="fa-solid fa-star"></i> FunPlex Points</div>
+
+        <div id="loyalty-signed-out">
+          <p>Sign in to earn points on this ride and use them on the next. You can also book without signing in.</p>
+          <button type="button" class="form-back-btn" id="loyalty-signin">
+            <i class="fa-brands fa-google"></i> Sign in with Google
+          </button>
+          <p class="loyalty-privacy">If you sign in, we store your Google name and email with your phone number and bookings to run the points programme.</p>
+        </div>
+
+        <p id="loyalty-in-app" hidden>To earn points, open this page in Chrome or Safari. Google sign-in does not work inside this app. You can still book here without points.</p>
+
+        <div id="loyalty-signed-in" hidden>
+          <p>Signed in as <strong id="loyalty-user"></strong> · <button type="button" class="loyalty-link" id="loyalty-signout">Sign out</button></p>
+          <p>Points available: <strong id="loyalty-balance">…</strong> · <a class="loyalty-link" href="points.html" target="_blank">History</a></p>
+          <label class="loyalty-use" id="loyalty-use-row" hidden>
+            <input type="checkbox" id="loyalty-use" />
+            <span id="loyalty-use-label"></span>
+          </label>
+        </div>
+
+        <p class="loyalty-error" id="loyalty-error" role="alert" hidden></p>
+      </div>
+
       <div class="fields-grid">
         <div class="field-group">
           <label class="field-label" for="name">Full Name <span class="required">*</span></label>
@@ -227,6 +257,18 @@
         <div class="summary-row total">
           <span>Total</span>
           <span id="summary-total">—</span>
+        </div>
+        <div class="summary-row" id="summary-discount-row" hidden>
+          <span>Points discount</span>
+          <span id="summary-discount"></span>
+        </div>
+        <div class="summary-row total" id="summary-due-row" hidden>
+          <span>Pay at venue</span>
+          <span id="summary-due"></span>
+        </div>
+        <div class="summary-row" id="summary-earn-row" hidden>
+          <span>Points you'll earn after the ride</span>
+          <span id="summary-earn"></span>
         </div>
       </div>
 

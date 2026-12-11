@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>My Points – FunPlex Go Karting</title>
+  <meta name="robots" content="noindex">
+  <link rel="icon" type="image/png" sizes="48x48" href="./favicon.png">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="css/booking.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Rajdhani:wght@400;500;600;700&family=Barlow:wght@300;400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+</head>
+<body>
+
+<!-- TOP BANNER -->
+<div class="top-banner">
+  <i class="fa-solid fa-bolt top-banner-icon"></i> 
+  <span>Brand new karts now available!</span>
+</div>
+
+<!-- NAV -->
+<nav>
+  <a href="index.html" class="nav-logo">
+    <img src="images/Funplex logo png.png" alt="FunPlex Motorsports Karting Arena" class="nav-logo-img">
+    <span class="nav-logo-text"><span class="logo-fun">FUN</span><span class="logo-plex">PLEX</span></span>
+  </a>
+  <ul class="nav-links">
+    <li><a href="index.html#rates">Pricing</a></li>
+    <li><a href="index.html#timings">Timings</a></li>
+    <li><a href="index.html#map-section">Find Us</a></li>
+    <li><a href="index.html#gallery">Gallery</a></li>
+    <li><a href="booking.html" class="nav-cta">Book Now</a></li>
+  </ul>
+  <button class="hamburger" id="hamburger" aria-label="Toggle menu" aria-expanded="false">
+    <span></span><span></span><span></span>
+  </button>
+</nav>
+
+<!-- Mobile Menu Drawer -->
+<div class="mobile-menu" id="mobileMenu">
+  <button class="mobile-menu-close" id="mobileMenuClose" aria-label="Close menu">&#10005;</button>
+  <ul class="mobile-nav-links">
+    <li><a href="index.html#rates">Pricing</a></li>
+    <li><a href="index.html#timings">Timings</a></li>
+    <li><a href="index.html#map-section">Find Us</a></li>
+    <li><a href="index.html#gallery">Gallery</a></li>
+    <li><a href="booking.html" class="mobile-nav-cta">Book Now</a></li>
+  </ul>
+</div>
+<div class="mobile-menu-overlay" id="menuOverlay"></div>
+
+<section class="booking-section" style="padding-top: 140px;">
+  <div class="booking-container" id="points-page">
+    <h1 class="form-step-title">My Points</h1>
+
+    <p id="points-off" hidden>FunPlex Points is not available yet.</p>
+    <p id="points-loading">Loading…</p>
+
+    <div class="loyalty-box" id="points-signed-out" hidden>
+      <p>Sign in with the Google account you used to book.</p>
+      <button type="button" class="form-back-btn" id="points-signin">
+        <i class="fa-brands fa-google"></i> Sign in with Google
+      </button>
+      <p class="loyalty-privacy">We store your Google name and email with your phone number and bookings to run the points programme.</p>
+    </div>
+
+    <p id="points-in-app" hidden>Open this page in Chrome or Safari. Google sign-in does not work inside this app.</p>
+
+    <p class="loyalty-error" id="points-error" role="alert" hidden></p>
+
+    <div id="points-account" hidden>
+      <p>Signed in as <strong id="points-user"></strong> · <button type="button" class="loyalty-link" id="points-signout">Sign out</button></p>
+      <div class="points-balance" id="points-balance">…</div>
+      <p>points. 100 points = ₹50 off, up to half the bill.</p>
+
+      <h2>Your upcoming bookings</h2>
+      <div id="points-bookings"></div>
+
+      <h2>History</h2>
+      <ul class="points-history" id="points-history"></ul>
+    </div>
+  </div>
+</section>
+
+<!-- FOOTER -->
+<footer>
+  <div class="footer-brand">
+    <div class="footer-logos">
+      <img src="images/Funplex logo png.png" alt="FunPlex Motorsports Karting Arena" class="footer-logo-img">
+      <img src="images/explorewingslogo.png" alt="Explorewings" class="footer-logo-img">
+    </div>
+    <p class="footer-desc">Trivandrum's only go-karting destination, right at Aakkulam. Real karts. Real speed. Real fun.</p>
+    <div class="footer-socials">
+      <a href="https://www.instagram.com/funplextvm" target="_blank" class="footer-social-link" aria-label="Instagram">
+        <i class="fa-brands fa-instagram"></i>
+      </a>
+      <a href="https://www.facebook.com/funplextvm" target="_blank" class="footer-social-link" aria-label="Facebook">
+        <i class="fa-brands fa-facebook"></i>
+      </a>
+    </div>
+  </div>
+  <div>
+    <div class="footer-col-title">Quick Links</div>
+    <ul class="footer-links">
+      <li><a href="index.html#rates">Pricing</a></li>
+      <li><a href="index.html#timings">Timings</a></li>
+      <li><a href="index.html#map-section">Find Us</a></li>
+      <li><a href="./booking.html">Book a Session</a></li>
+    </ul>
+  </div>
+  <div>
+    <div class="footer-col-title">Contact</div>
+    <ul class="footer-links">
+      <li><a href="#">Aakkulam, Thiruvananthapuram</a></li>
+      <li><a href="tel:+919497188199">+91 94971 88199</a></li>
+      <li><a href="tel:+919495620773">+91 94956 20773</a></li>
+      <li><a href="mailto:funplextvm@gmail.com">funplextvm@gmail.com</a></li>
+      <li><a href="https://maps.app.goo.gl/aAWwi8odpyB77HBD9" target="_blank">Get Directions</a></li>
+    </ul>
+  </div>
+</footer>
+<div class="footer-bottom">
+  <p>© 2026 FunPlex Go Karting by Explorewings. All rights reserved.</p>
+  <p>Aakkulam, Thiruvananthapuram, Kerala</p>
+</div>
+
+<a href="https://wa.me/919497188199" target="_blank" class="whatsapp-float" aria-label="Chat on WhatsApp">
+  <i class="fa-brands fa-whatsapp"></i>
+</a>
+
+<script type="module" src="js/points-page.js"></script>
+<script src="script.js"></script>
+</body>
+</html>

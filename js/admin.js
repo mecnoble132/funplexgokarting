@@ -2,7 +2,16 @@
 //  ADMIN DASHBOARD — FunPlex Go Karting
 // ============================================
 
-import { db } from './firebase-config.js';
+import { firebaseConfig } from './firebase-config.js';
+import { normalizePhone } from './phone.js';
+import { escapeHtml } from './escape-html.js';
+import { quoteFor, takePayment, adjustPoints } from './settlement.js';
+import {
+  getAuth,
+  signInWithEmailAndPassword,
+  onAuthStateChanged,
+  signOut
+} from "https://www.gstatic.com/firebasejs/11.0.0/firebase-auth.js";
 import {
   collection,
   doc,
@@ -11,15 +20,21 @@ import {
   addDoc,
   deleteDoc,
   updateDoc,
+  onSnapshot,
   runTransaction,
   query,
   where,
   orderBy
 } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-app.js";
+import { getFirestore } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
+
+// A separate app instance, so a customer signing in with Google on the booking
+// page in the same browser does not replace the staff session
+const app = initializeApp(firebaseConfig, 'staff');
+const db = getFirestore(app);
 
 // ── CONFIG ───────────────────────────────────
-
-const ADMIN_PASSWORD = "funplex2026"; // Change this anytime
 
 const PACKAGES = {
   "adult_10": { name: "10 Laps — Adult Go-Kart", price: 399, duration: 15 },
@@ -54,37 +69,94 @@ function getWindowSlots(startTime, duration, count) {
 }
 
 let autoRefreshInterval = null;
+let stopTodayListener = null;
+let todayBookings = [];
+let staffRole = 'staff';
+const balances = new Map();  // customer uid -> points balance
 
 // ── DOM ──────────────────────────────────────
 
 const $ = id => document.getElementById(id);
 
 // ── LOGIN ────────────────────────────────────
+// A signed-in account is staff only if staff/{uid} exists. firestore.rules
+// enforces the same check, so hiding the dashboard is not the protection.
+
+const auth = getAuth(app);
 
 $('login-btn').addEventListener('click', tryLogin);
-$('login-password').addEventListener('keydown', e => {
-  if (e.key === 'Enter') tryLogin();
+['login-email', 'login-password'].forEach(id => {
+  $(id).addEventListener('keydown', e => {
+    if (e.key === 'Enter') tryLogin();
+  });
 });
 
-function tryLogin() {
-  const val = $('login-password').value;
-  if (val === ADMIN_PASSWORD) {
-    $('login-screen').style.display = 'none';
-    $('dashboard').classList.remove('hidden');
-    initDashboard();
-  } else {
-    $('login-error').classList.remove('hidden');
-    $('login-password').value = '';
-    $('login-password').focus();
+async function tryLogin() {
+  const email = $('login-email').value.trim();
+  const password = $('login-password').value;
+  if (!email || !password) return showLoginError('Enter your email and password.');
+
+  $('login-error').classList.add('hidden');
+  $('login-btn').disabled = true;
+  try {
+    await signInWithEmailAndPassword(auth, email, password);
+  } catch (e) {
+    console.error(e);
+    showLoginError(e.code === 'auth/network-request-failed'
+      ? 'No connection. Check the internet and try again.'
+      : e.code === 'auth/too-many-requests'
+        ? 'Too many attempts. Wait a few minutes.'
+        : 'Incorrect email or password.');
   }
+  $('login-btn').disabled = false;
+}
+
+function showLoginError(msg) {
+  $('login-error-msg').textContent = msg;
+  $('login-error').classList.remove('hidden');
+  $('login-password').value = '';
+}
+
+onAuthStateChanged(auth, async user => {
+  if (!user) return showLoginScreen();
+
+  try {
+    const staff = await getDoc(doc(db, 'staff', user.uid));
+    if (!staff.exists()) {
+      showLoginError('This account does not have staff access.');
+      return signOut(auth);
+    }
+    staffRole = staff.data().role;
+  } catch (e) {
+    console.error(e);
+    showLoginError('Could not check staff access. Try again.');
+    return signOut(auth);
+  }
+
+  $('login-error').classList.add('hidden');
+  $('login-password').value = '';
+  $('login-screen').style.display = 'none';
+  $('dashboard').classList.remove('hidden');
+  initDashboard();
+});
+
+// Removes customer data from the page as well as hiding it
+function showLoginScreen() {
+  if (autoRefreshInterval) clearInterval(autoRefreshInterval);
+  stopListening();
+  balances.clear();
+  $('pay-modal').classList.add('hidden');
+  $('adjust-modal').classList.add('hidden');
+  ['today-list', 'all-list', 'blocks-list'].forEach(id => { $(id).innerHTML = ''; });
+  $('walkin-modal').classList.add('hidden');
+  $('block-modal').classList.add('hidden');
+  $('dashboard').classList.add('hidden');
+  $('login-screen').style.display = 'flex';
 }
 
 $('logout-btn').addEventListener('click', () => {
-  if (autoRefreshInterval) clearInterval(autoRefreshInterval);
-  $('login-screen').style.display = 'flex';
-  $('dashboard').classList.add('hidden');
-  $('login-password').value = '';
   $('login-error').classList.add('hidden');
+  signOut(auth);
 });
 
 // ── INIT ─────────────────────────────────────
@@ -94,7 +166,7 @@ async function initDashboard() {
   await loadTodayBookings();
   await loadAllBookings();
   await loadBlocks();
-  startAutoRefresh();
+  if (auth.currentUser) startAutoRefresh();
 }
 
 function startAutoRefresh() {
@@ -235,41 +307,64 @@ function applyDateFilter() {
 }
 
 // ── LOAD TODAY'S BOOKINGS ────────────────────
+// Live, so a customer ticking "use points" at the counter changes the amount due
 
-async function loadTodayBookings(silent = false) {
+function stopListening() {
+  if (stopTodayListener) stopTodayListener();
+  stopTodayListener = null;
+}
+
+function loadTodayBookings(silent = false) {
   const list = $('today-list');
   const loading = $('today-loading');
   const empty = $('today-empty');
-
-  // Always clear list to prevent duplicates on refresh
-  list.innerHTML = '';
-  empty.classList.add('hidden');
   if (!silent) loading.style.display = 'flex';
 
-  try {
+  stopListening();
+  let latest = 0;
+
+  return new Promise(resolve => {
+    const fail = e => {
+      console.error(e);
+      loading.style.display = 'none';
+      list.innerHTML = '<p style="color:var(--gray); font-family:Rajdhani,sans-serif; padding:20px 0;">Error loading bookings.</p>';
+      resolve();
+    };
+
     const q = query(collection(db, 'bookings'), where('date', '==', todayStr()));
-    const snap = await getDocs(q);
-    const bookings = [];
-    snap.forEach(d => bookings.push(d.data()));
+    stopTodayListener = onSnapshot(q, async snap => {
+      const mine = ++latest;
+      try {
+        const bookings = [];
+        snap.forEach(d => bookings.push({ ...d.data(), bookingId: d.id }));
+        await loadBalances(bookings);
+        if (mine !== latest || !auth.currentUser) return;
 
-    // Sort by time descending — latest first
-    bookings.sort((a, b) => b.time.localeCompare(a.time));
+        // Sort by time descending — latest first
+        bookings.sort((a, b) => b.time.localeCompare(a.time));
+        todayBookings = bookings;
 
-    loading.style.display = 'none';
+        loading.style.display = 'none';
+        empty.classList.toggle('hidden', bookings.length > 0);
+        list.replaceChildren(...bookings.map(createBookingCard));
+        updateStats(bookings);
 
-    if (bookings.length === 0) {
-      empty.classList.remove('hidden');
-    } else {
-      bookings.forEach(b => list.appendChild(createBookingCard(b)));
-    }
+        const search = $('search-input').value.trim();
+        if (search) applySearch(search);
+        resolve();
+      } catch (e) {
+        fail(e);
+      }
+    }, fail);
+  });
+}
 
-    updateStats(bookings);
-
-  } catch (e) {
-    console.error(e);
-    loading.style.display = 'none';
-    list.innerHTML = '<p style="color:var(--gray); font-family:Rajdhani,sans-serif; padding:20px 0;">Error loading bookings.</p>';
-  }
+async function loadBalances(bookings) {
+  const uids = [...new Set(bookings.map(b => b.customerUid).filter(Boolean))];
+  await Promise.all(uids.map(async uid => {
+    const account = await getDoc(doc(db, 'loyalty', uid));
+    balances.set(uid, account.exists() ? account.data().balance || 0 : 0);
+  }));
 }
 
 // ── LOAD ALL BOOKINGS ────────────────────────
@@ -287,7 +382,8 @@ async function loadAllBookings(silent = false) {
   try {
     const snap = await getDocs(collection(db, 'bookings'));
     const bookings = [];
-    snap.forEach(d => bookings.push(d.data()));
+    snap.forEach(d => bookings.push({ ...d.data(), bookingId: d.id }));
+    await loadBalances(bookings);
 
     // Sort by date desc, then time desc — latest first
     bookings.sort((a, b) => {
@@ -319,151 +415,295 @@ async function loadAllBookings(silent = false) {
 
 // ── UPDATE STATS ─────────────────────────────
 
-function updateStats(todayBookings) {
-  const confirmed = todayBookings.filter(b => b.status !== 'cancelled');
-  // Revenue only counts completed bookings — payment collected at venue
-  const revenue = confirmed
+function updateStats(bookings) {
+  const active = bookings.filter(b => b.status !== 'cancelled' && b.status !== 'no_show');
+  // Money actually collected. Older completed bookings have only a total.
+  const revenue = active
     .filter(b => b.status === 'completed')
-    .reduce((sum, b) => sum + (b.total || 0), 0);
-  const riders = confirmed.reduce((sum, b) => sum + (b.riders || 0), 0);
+    .reduce((sum, b) => sum + (b.amountPaid ?? b.total ?? 0), 0);
+  const riders = active.reduce((sum, b) => sum + (b.riders || 0), 0);
 
-  $('stat-today').textContent = confirmed.length;
+  $('stat-today').textContent = active.length;
   $('stat-revenue').textContent = `₹${revenue}`;
   $('stat-riders').textContent = riders;
 }
 
 // ── CREATE BOOKING CARD ──────────────────────
 
+const STATUS_BADGES = {
+  confirmed: ['badge-confirmed', 'Confirmed'],
+  arrived: ['badge-arrived', 'Arrived'],
+  completed: ['badge-completed', 'Paid'],
+  no_show: ['badge-noshow', 'No-show'],
+  cancelled: ['badge-noshow', 'Cancelled']
+};
+
+const ACTION_BUTTONS = {
+  arrived: ['btn-complete', 'fa-user-check', 'Arrived'],
+  pay: ['btn-complete', 'fa-indian-rupee-sign', 'Take Payment'],
+  no_show: ['btn-undo', 'fa-user-xmark', 'No-show'],
+  cancel: ['btn-undo', 'fa-ban', 'Cancel Booking'],
+  adjust: ['btn-call', 'fa-star', 'Adjust Points']
+};
+
+function actionsFor(b) {
+  const actions = [];
+  const due = b.date <= todayStr();  // nothing to mark on a future booking
+  if (b.status === 'confirmed' && due) actions.push('arrived', 'no_show');
+  if (b.status === 'arrived') actions.push('pay', 'no_show');
+  if (b.status === 'no_show') actions.push('arrived');  // turned up after all
+  if (b.status === 'confirmed') actions.push('cancel');
+  if (b.customerUid && staffRole === 'manager') actions.push('adjust');
+  return actions;
+}
+
+function detail(label, value, extraClass = '') {
+  return `<div class="booking-detail ${extraClass}">
+    <span class="booking-detail-label">${label}</span>
+    <span class="booking-detail-value">${escapeHtml(value)}</span>
+  </div>`;
+}
+
 function createBookingCard(b) {
   const isWalkin = b.walkin === true;
   const isCompleted = b.status === 'completed';
+  const isOpen = b.status === 'confirmed' || b.status === 'arrived';
+  const [badgeClass, badgeText] = STATUS_BADGES[b.status] || STATUS_BADGES.confirmed;
+  const balance = balances.get(b.customerUid) || 0;
+  const quote = quoteFor(b, balance, PACKAGES);
 
   const card = document.createElement('div');
   card.className = `booking-card${isCompleted ? ' completed' : ''}${isWalkin ? ' walkin' : ''}`;
-  card.id = `card-${b.bookingId}`;
   card.dataset.date = b.date;
+
+  const pkgDuration = Object.values(PACKAGES).find(p => p.name === b.package)?.duration || 15;
+  const timeEnd = b.timeEnd || minsToTime(timeToMins(b.time) + pkgDuration);
+
+  let money;
+  if (isCompleted) {
+    money = detail('Collected', `₹${b.amountPaid ?? b.total}`)
+      + (b.pointsRedeemed ? detail('Points used', `${b.pointsRedeemed} (₹${b.discount} off)`) : '')
+      + (b.pointsEarned ? detail('Points added', b.pointsEarned) : '');
+  } else if (isOpen) {
+    money = detail('Bill', `₹${quote.bill}`)
+      + (b.customerUid ? detail('Points balance', balance) : '')
+      + (quote.redeem ? detail('Points discount', `−₹${quote.discount} (${quote.redeem} points)`) : '')
+      + detail('Amount due', `₹${quote.due}`, 'amount-due');
+  } else {
+    money = detail('Total', `₹${b.total}`);
+  }
 
   card.innerHTML = `
     <div>
       <div class="booking-top">
         <div>
-          <div class="booking-id">${b.bookingId}</div>
-          <div class="booking-name">${b.name}</div>
+          <div class="booking-id">${escapeHtml(b.bookingId)}</div>
+          <div class="booking-name">${escapeHtml(b.name)}</div>
         </div>
         <div class="booking-badges">
           ${isWalkin ? '<span class="badge badge-walkin">Walk-in</span>' : ''}
-          <span class="badge ${isCompleted ? 'badge-completed' : 'badge-confirmed'}">
-            ${isCompleted ? 'Completed' : 'Confirmed'}
-          </span>
+          <span class="badge ${badgeClass}">${badgeText}</span>
         </div>
       </div>
 
       <div class="booking-details" style="margin-top:12px;">
-        <div class="booking-detail">
-          <span class="booking-detail-label">Package</span>
-          <span class="booking-detail-value">${b.package}</span>
-        </div>
-        <div class="booking-detail">
-          <span class="booking-detail-label">Date</span>
-          <span class="booking-detail-value">${formatDate(b.date)}</span>
-        </div>
-        <div class="booking-detail">
-          <span class="booking-detail-label">Time</span>
-          <span class="booking-detail-value">${b.timeEnd ? `${formatTime(b.time)} – ${formatTime(b.timeEnd)}` : `${formatTime(b.time)} – ${formatTime(minsToTime(timeToMins(b.time) + (PACKAGES[Object.keys(PACKAGES).find(k => PACKAGES[k].name === b.package)]?.duration || 15)))}`}</span>
-        </div>
-        <div class="booking-detail">
-          <span class="booking-detail-label">Riders</span>
-          <span class="booking-detail-value booking-riders">${b.riders}</span>
-        </div>
-        ${b.phone ? `<div class="booking-detail">
-          <span class="booking-detail-label">Phone</span>
-          <span class="booking-detail-value">${b.phone}</span>
-        </div>` : ''}
-        <div class="booking-detail">
-          <span class="booking-detail-label">Total</span>
-          <span class="booking-detail-value booking-total">₹${b.total}</span>
-        </div>
+        ${detail('Package', b.package)}
+        ${detail('Date', formatDate(b.date))}
+        ${detail('Time', `${formatTime(b.time)} – ${formatTime(timeEnd)}`)}
+        ${detail('Riders', b.riders)}
+        ${b.phone ? detail('Phone', b.phone) : ''}
+        ${money}
       </div>
+      ${isOpen && quote.warning ? `<p class="booking-warning">${escapeHtml(quote.warning)}</p>` : ''}
     </div>
 
     <div class="booking-actions" style="margin-top:14px;">
-      <a href="tel:${b.phone}" class="action-btn btn-call">
+      <a href="tel:${escapeHtml(b.phone)}" class="action-btn btn-call">
         <i class="fa-solid fa-phone"></i> Call
       </a>
-      <button class="action-btn ${isCompleted ? 'btn-undo' : 'btn-complete'}" id="complete-${b.bookingId}">
-        <i class="fa-solid ${isCompleted ? 'fa-rotate-left' : 'fa-flag-checkered'}"></i>
-        ${isCompleted ? 'Undo' : 'Mark Complete'}
-      </button>
+      ${actionsFor(b).map(name => {
+        const [style, icon, label] = ACTION_BUTTONS[name];
+        return `<button class="action-btn ${style}" data-action="${name}">
+          <i class="fa-solid ${icon}"></i> ${label}
+        </button>`;
+      }).join('')}
     </div>
   `;
 
-  // Mark complete / undo — single handler via data-state
-  const completeBtn = card.querySelector(`#complete-${b.bookingId}`);
-  if (completeBtn) {
-    completeBtn.dataset.state = isCompleted ? 'completed' : 'confirmed';
-    completeBtn.addEventListener('click', () => toggleComplete(b.bookingId, card, completeBtn));
-  }
+  card.querySelectorAll('[data-action]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const action = btn.dataset.action;
+      if (action === 'pay') openPayModal(b, quote);
+      else if (action === 'adjust') openAdjustModal(b);
+      else if (action === 'cancel') cancelBooking(b, btn);
+      else setStatus(b.bookingId, action, btn);
+    });
+  });
 
   return card;
 }
 
-// ── MARK COMPLETE & UNDO ─────────────────────
-// Uses data-state attribute to track status — no replaceWith needed
+// ── ARRIVED / NO-SHOW ────────────────────────
 
-async function toggleComplete(bookingId, card, btn) {
-  const isCompleted = btn.dataset.state === 'completed';
+async function setStatus(bookingId, status, btn) {
   btn.disabled = true;
-  btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Saving...';
-
   try {
-    if (isCompleted) {
-      // UNDO — set back to confirmed
-      await updateDoc(doc(db, 'bookings', bookingId), { status: 'confirmed' });
-      card.classList.remove('completed');
-      btn.dataset.state = 'confirmed';
-      btn.innerHTML = '<i class="fa-solid fa-flag-checkered"></i> Mark Complete';
-      btn.classList.remove('btn-undo');
-      btn.classList.add('btn-complete');
-      const badge = card.querySelector('.badge-completed');
-      if (badge) { badge.className = 'badge badge-confirmed'; badge.textContent = 'Confirmed'; }
-    } else {
-      // COMPLETE
-      await updateDoc(doc(db, 'bookings', bookingId), { status: 'completed' });
-      card.classList.add('completed');
-      btn.dataset.state = 'completed';
-      btn.innerHTML = '<i class="fa-solid fa-rotate-left"></i> Undo';
-      btn.classList.remove('btn-complete');
-      btn.classList.add('btn-undo');
-      const badge = card.querySelector('.badge-confirmed');
-      if (badge) { badge.className = 'badge badge-completed'; badge.textContent = 'Completed'; }
-    }
-    btn.disabled = false;
-
-    // Update revenue stat immediately without waiting for refresh
-    const allCards = document.querySelectorAll('#today-list .booking-card');
-    const todayBookings = [];
-    allCards.forEach(c => {
-      todayBookings.push({
-        status: c.querySelector('.badge-completed') ? 'completed' : 'confirmed',
-        total: parseInt(c.querySelector('.booking-total')?.textContent?.replace('₹', '') || 0),
-        riders: parseInt(c.querySelector('.booking-riders')?.textContent || 0)
-      });
-    });
-    // Re-read from Firebase for accurate stats
-    const q = query(collection(db, 'bookings'), where('date', '==', todayStr()));
-    const snap = await getDocs(q);
-    const fresh = [];
-    snap.forEach(d => fresh.push(d.data()));
-    updateStats(fresh);
-
+    await updateDoc(doc(db, 'bookings', bookingId), { status });
+    await loadAllBookings(true);
   } catch (e) {
     console.error(e);
     btn.disabled = false;
-    btn.innerHTML = isCompleted
-      ? '<i class="fa-solid fa-rotate-left"></i> Undo'
-      : '<i class="fa-solid fa-flag-checkered"></i> Mark Complete';
+    alert('Could not save. Refresh and try again.');
   }
 }
+
+// ── CANCEL ───────────────────────────────────
+// Frees the time slots. Points asked for on the booking are released with it.
+
+async function cancelBooking(b, btn) {
+  if (!confirm(`Cancel ${b.name}'s booking on ${formatDate(b.date)} at ${formatTime(b.time)}? This cannot be undone.`)) return;
+  btn.disabled = true;
+  try {
+    // Never free a time that another live booking is using
+    const sameDay = await getDocs(query(collection(db, 'bookings'), where('date', '==', b.date)));
+    const inUse = new Set();
+    sameDay.forEach(d => {
+      const other = d.data();
+      if (d.id !== b.bookingId && other.status !== 'cancelled') {
+        (other.windowSlots || []).forEach(t => inUse.add(t));
+      }
+    });
+    const free = (b.windowSlots || []).filter(t => !inUse.has(t));
+
+    await runTransaction(db, async tx => {
+      const ref = doc(db, 'bookings', b.bookingId);
+      if ((await tx.get(ref)).data()?.status !== 'confirmed') throw new Error('NOT_CONFIRMED');
+      tx.update(ref, { status: 'cancelled' });
+      free.forEach(t => tx.delete(doc(db, 'slots', `${b.date}_${t}`)));
+    });
+    await loadAllBookings(true);
+  } catch (e) {
+    console.error(e);
+    btn.disabled = false;
+    alert('Could not cancel. Refresh and try again.');
+  }
+}
+
+// ── TAKE PAYMENT ─────────────────────────────
+
+let paying = null;  // { bookingId, due }
+
+function openPayModal(b, quote) {
+  paying = { bookingId: b.bookingId, due: quote.due };
+  $('pay-name').textContent = b.name;
+  $('pay-bill').textContent = `₹${quote.bill}`;
+  $('pay-discount').textContent = quote.redeem ? `−₹${quote.discount} (${quote.redeem} points)` : 'None';
+  $('pay-due').textContent = `₹${quote.due}`;
+  $('pay-earn').textContent = b.customerUid ? quote.earn : 'None (booked without sign-in)';
+  $('pay-warning').textContent = quote.warning;
+  showPayError('');
+  setPayBusy(false);
+  $('pay-modal').classList.remove('hidden');
+}
+
+function closePayModal() {
+  $('pay-modal').classList.add('hidden');
+}
+
+function showPayError(msg) {
+  $('pay-error-msg').textContent = msg;
+  $('pay-error').classList.toggle('hidden', !msg);
+}
+
+function setPayBusy(busy) {
+  document.querySelectorAll('[data-pay]').forEach(btn => { btn.disabled = busy; });
+}
+
+async function pay(method) {
+  setPayBusy(true);
+  try {
+    await takePayment(db, {
+      bookingId: paying.bookingId,
+      method,
+      expectedDue: paying.due,
+      staffUid: auth.currentUser.uid,
+      packages: PACKAGES
+    });
+    closePayModal();
+  } catch (e) {
+    console.error(e);
+    // Buttons stay disabled for these two: the figure on screen is stale
+    if (e.message === 'AMOUNT_CHANGED') {
+      showPayError('The amount changed. Close this and check the new amount.');
+    } else if (e.message === 'ALREADY_PAID') {
+      showPayError('This booking is already paid or no longer marked as arrived.');
+    } else {
+      showPayError('Could not save. Nothing was recorded. Try again.');
+      setPayBusy(false);
+    }
+  }
+  await loadTodayBookings(true);
+  await loadAllBookings(true);
+}
+
+document.querySelectorAll('[data-pay]').forEach(btn => {
+  btn.addEventListener('click', () => pay(btn.dataset.pay));
+});
+$('pay-close').addEventListener('click', closePayModal);
+$('pay-cancel').addEventListener('click', closePayModal);
+
+// ── MANAGER CORRECTION ───────────────────────
+
+let adjusting = null;  // the booking whose customer is being corrected
+
+function openAdjustModal(b) {
+  adjusting = b;
+  $('adjust-name').textContent = b.name;
+  $('adjust-balance').textContent = balances.get(b.customerUid) || 0;
+  $('adjust-points').value = '';
+  $('adjust-reason').value = '';
+  showAdjustError('');
+  $('adjust-submit').disabled = false;
+  $('adjust-modal').classList.remove('hidden');
+}
+
+function closeAdjustModal() {
+  $('adjust-modal').classList.add('hidden');
+}
+
+function showAdjustError(msg) {
+  $('adjust-error-msg').textContent = msg;
+  $('adjust-error').classList.toggle('hidden', !msg);
+}
+
+$('adjust-submit').addEventListener('click', async () => {
+  const points = Number($('adjust-points').value);
+  const reason = $('adjust-reason').value.trim();
+  if (!Number.isInteger(points) || points === 0) return showAdjustError('Enter points to add, or a minus number to remove.');
+  if (!reason) return showAdjustError('Enter a reason.');
+
+  $('adjust-submit').disabled = true;
+  try {
+    await adjustPoints(db, {
+      uid: adjusting.customerUid,
+      bookingId: adjusting.bookingId,
+      points,
+      reason,
+      staffUid: auth.currentUser.uid
+    });
+    closeAdjustModal();
+    await loadTodayBookings(true);
+    await loadAllBookings(true);
+  } catch (e) {
+    console.error(e);
+    $('adjust-submit').disabled = false;
+    showAdjustError(e.message === 'NEGATIVE_BALANCE'
+      ? 'That would take the balance below zero.'
+      : 'Could not save. Try again.');
+  }
+});
+$('adjust-close').addEventListener('click', closeAdjustModal);
+$('adjust-cancel').addEventListener('click', closeAdjustModal);
 
 // ── WALK-IN MODAL ────────────────────────────
 
@@ -552,7 +792,7 @@ $('walkin-modal').addEventListener('click', e => {
 
 $('modal-submit').addEventListener('click', async () => {
   const name = $('wi-name').value.trim();
-  const phone = $('wi-phone').value.trim();
+  const phone = normalizePhone($('wi-phone').value);
   const pkg = $('wi-package').value;
   const date = $('wi-date').value;
   const time = $('wi-time').value;
@@ -561,7 +801,7 @@ $('modal-submit').addEventListener('click', async () => {
 
   // Validate
   if (!name) return showModalError('Please enter customer name.');
-  if (!phone || !/^\d{10}$/.test(phone.replace(/\s/g, '')))
+  if (!phone)
     return showModalError('Please enter a valid 10-digit phone number.');
   if (!pkg) return showModalError('Please select a package.');
   if (!date) return showModalError('Please select a date.');
@@ -837,9 +1077,9 @@ function createBlockCard(b) {
     <div class="block-card-left">
       <div class="block-card-date">${formatDate(b.date)}${isPast ? ' <span class="block-past-tag">Past</span>' : ''}</div>
       <div class="block-card-time"><i class="fa-solid fa-clock"></i> ${timeLabel}</div>
-      <div class="block-card-reason"><i class="fa-solid fa-tag"></i> ${b.reason}</div>
+      <div class="block-card-reason"><i class="fa-solid fa-tag"></i> ${escapeHtml(b.reason)}</div>
     </div>
-    <button class="action-btn btn-delete-block" data-id="${b.id}" aria-label="Delete block">
+    <button class="action-btn btn-delete-block" data-id="${escapeHtml(b.id)}" aria-label="Delete block">
       <i class="fa-solid fa-trash"></i> Delete
     </button>
   `;
