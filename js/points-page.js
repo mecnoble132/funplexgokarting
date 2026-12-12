@@ -136,10 +136,13 @@ function bookingCard(b) {
     ${used
       ? `Using ${used} points. <strong>Pay at venue: ₹${total - discountFor(used)}</strong>`
       : `Pay at venue: ₹${total}`}
+    ${!used && b.pointsRequested > 0
+      ? `<br>You asked to use ${escapeHtml(b.pointsRequested)} points here, but your other bookings or balance do not leave enough.`
+      : ''}
   `;
 
   // Offer to remove points, or to add them (again, if more can now be used)
-  if (used) card.append(button('Remove points', () => setPoints(b.bookingId, 0)));
+  if (b.pointsRequested > 0) card.append(button('Remove points', () => setPoints(b.bookingId, 0)));
   if (spendable > used) {
     card.append(button(`Use ${spendable} points (₹${discountFor(spendable)} off)`,
       () => setPoints(b.bookingId, spendable)));

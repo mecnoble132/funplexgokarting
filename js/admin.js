@@ -19,7 +19,6 @@ import {
   getDocs,
   addDoc,
   deleteDoc,
-  updateDoc,
   onSnapshot,
   runTransaction,
   query,
@@ -71,6 +70,10 @@ function getWindowSlots(startTime, duration, count) {
 let autoRefreshInterval = null;
 let stopTodayListener = null;
 let todayBookings = [];
+let allBookings = [];
+let todaySnapshot = 0;      // only the newest today-list snapshot may render
+let todayWaiting = [];      // callers waiting for the today list
+let allLoad = 0;            // only the newest All Bookings load may render
 let staffRole = 'staff';
 const balances = new Map();  // customer uid -> points balance
 
@@ -144,6 +147,9 @@ onAuthStateChanged(auth, async user => {
 function showLoginScreen() {
   if (autoRefreshInterval) clearInterval(autoRefreshInterval);
   stopListening();
+  settleToday();
+  todayBookings = [];
+  allBookings = [];
   balances.clear();
   $('pay-modal').classList.add('hidden');
   $('adjust-modal').classList.add('hidden');
@@ -312,6 +318,11 @@ function applyDateFilter() {
 function stopListening() {
   if (stopTodayListener) stopTodayListener();
   stopTodayListener = null;
+  todaySnapshot++;  // a snapshot still loading balances must not render
+}
+
+function settleToday() {
+  todayWaiting.splice(0).forEach(resolve => resolve());
 }
 
 function loadTodayBookings(silent = false) {
@@ -321,24 +332,25 @@ function loadTodayBookings(silent = false) {
   if (!silent) loading.style.display = 'flex';
 
   stopListening();
-  let latest = 0;
 
+  // A later call replaces the listener, so whichever renders next answers everyone
   return new Promise(resolve => {
+    todayWaiting.push(resolve);
     const fail = e => {
       console.error(e);
       loading.style.display = 'none';
       list.innerHTML = '<p style="color:var(--gray); font-family:Rajdhani,sans-serif; padding:20px 0;">Error loading bookings.</p>';
-      resolve();
+      settleToday();
     };
 
     const q = query(collection(db, 'bookings'), where('date', '==', todayStr()));
     stopTodayListener = onSnapshot(q, async snap => {
-      const mine = ++latest;
+      const mine = ++todaySnapshot;
       try {
         const bookings = [];
         snap.forEach(d => bookings.push({ ...d.data(), bookingId: d.id }));
         await loadBalances(bookings);
-        if (mine !== latest || !auth.currentUser) return;
+        if (mine !== todaySnapshot || !auth.currentUser) return;
 
         // Sort by time descending — latest first
         bookings.sort((a, b) => b.time.localeCompare(a.time));
@@ -351,9 +363,9 @@ function loadTodayBookings(silent = false) {
 
         const search = $('search-input').value.trim();
         if (search) applySearch(search);
-        resolve();
+        settleToday();
       } catch (e) {
-        fail(e);
+        if (mine === todaySnapshot) fail(e);
       }
     }, fail);
   });
@@ -374,16 +386,22 @@ async function loadAllBookings(silent = false) {
   const loading = $('all-loading');
   const empty = $('all-empty');
 
-  // Always clear list to prevent duplicates on refresh
-  list.innerHTML = '';
-  empty.classList.add('hidden');
-  if (!silent) loading.style.display = 'flex';
+  if (!auth.currentUser) return;
+  const mine = ++allLoad;
+
+  if (!silent) {
+    list.innerHTML = '';
+    empty.classList.add('hidden');
+    loading.style.display = 'flex';
+  }
 
   try {
     const snap = await getDocs(collection(db, 'bookings'));
     const bookings = [];
     snap.forEach(d => bookings.push({ ...d.data(), bookingId: d.id }));
     await loadBalances(bookings);
+    // Superseded by a newer load, or signed out while waiting
+    if (mine !== allLoad || !auth.currentUser) return;
 
     // Sort by date desc, then time desc — latest first
     bookings.sort((a, b) => {
@@ -393,11 +411,10 @@ async function loadAllBookings(silent = false) {
 
     loading.style.display = 'none';
 
-    if (bookings.length === 0) {
-      empty.classList.remove('hidden');
-    } else {
-      bookings.forEach(b => list.appendChild(createBookingCard(b)));
-    }
+    empty.classList.toggle('hidden', bookings.length > 0);
+    list.replaceChildren(...bookings.map(createBookingCard));
+    allBookings = bookings;
+    updateRevenue();
 
     // Total bookings stat
     $('stat-total').textContent = bookings.length;
@@ -409,7 +426,7 @@ async function loadAllBookings(silent = false) {
 
   } catch (e) {
     console.error(e);
-    loading.style.display = 'none';
+    if (mine === allLoad) loading.style.display = 'none';
   }
 }
 
@@ -417,15 +434,23 @@ async function loadAllBookings(silent = false) {
 
 function updateStats(bookings) {
   const active = bookings.filter(b => b.status !== 'cancelled' && b.status !== 'no_show');
-  // Money actually collected. Older completed bookings have only a total.
-  const revenue = active
-    .filter(b => b.status === 'completed')
-    .reduce((sum, b) => sum + (b.amountPaid ?? b.total ?? 0), 0);
   const riders = active.reduce((sum, b) => sum + (b.riders || 0), 0);
 
   $('stat-today').textContent = active.length;
-  $('stat-revenue').textContent = `₹${revenue}`;
   $('stat-riders').textContent = riders;
+  updateRevenue();
+}
+
+// Money collected today, whatever day the ride was booked for
+function updateRevenue() {
+  // The today list is live, so its copy of a booking wins
+  const latest = new Map([...allBookings, ...todayBookings].map(b => [b.bookingId, b]));
+  const revenue = [...latest.values()]
+    .filter(b => b.status === 'completed')
+    // Older completed bookings have no completedAt and only a total
+    .filter(b => (b.completedAt ? new Date(b.completedAt).toLocaleDateString('en-CA') : b.date) === todayStr())
+    .reduce((sum, b) => sum + (b.amountPaid ?? b.total ?? 0), 0);
+  $('stat-revenue').textContent = `₹${revenue}`;
 }
 
 // ── CREATE BOOKING CARD ──────────────────────
@@ -446,13 +471,21 @@ const ACTION_BUTTONS = {
   adjust: ['btn-call', 'fa-star', 'Adjust Points']
 };
 
+const CANCELLABLE = ['confirmed', 'arrived', 'no_show'];
+
+// Statuses each button may move a booking from
+const MOVES_FROM = {
+  arrived: ['confirmed', 'no_show'],
+  no_show: ['confirmed', 'arrived']
+};
+
 function actionsFor(b) {
   const actions = [];
   const due = b.date <= todayStr();  // nothing to mark on a future booking
   if (b.status === 'confirmed' && due) actions.push('arrived', 'no_show');
   if (b.status === 'arrived') actions.push('pay', 'no_show');
   if (b.status === 'no_show') actions.push('arrived');  // turned up after all
-  if (b.status === 'confirmed') actions.push('cancel');
+  if (CANCELLABLE.includes(b.status)) actions.push('cancel');
   if (b.customerUid && staffRole === 'manager') actions.push('adjust');
   return actions;
 }
@@ -545,16 +578,24 @@ function createBookingCard(b) {
 
 // ── ARRIVED / NO-SHOW ────────────────────────
 
+// Checked inside a transaction, because the card on screen may be out of date
 async function setStatus(bookingId, status, btn) {
   btn.disabled = true;
   try {
-    await updateDoc(doc(db, 'bookings', bookingId), { status });
-    await loadAllBookings(true);
+    await runTransaction(db, async tx => {
+      const ref = doc(db, 'bookings', bookingId);
+      const current = (await tx.get(ref)).data()?.status;
+      if (!MOVES_FROM[status].includes(current)) throw new Error('CHANGED');
+      tx.update(ref, { status });
+    });
   } catch (e) {
     console.error(e);
     btn.disabled = false;
-    alert('Could not save. Refresh and try again.');
+    alert(e.message === 'CHANGED'
+      ? 'This booking was changed somewhere else. The list will refresh.'
+      : 'Could not save. Refresh and try again.');
   }
+  await loadAllBookings(true);
 }
 
 // ── CANCEL ───────────────────────────────────
@@ -577,7 +618,7 @@ async function cancelBooking(b, btn) {
 
     await runTransaction(db, async tx => {
       const ref = doc(db, 'bookings', b.bookingId);
-      if ((await tx.get(ref)).data()?.status !== 'confirmed') throw new Error('NOT_CONFIRMED');
+      if (!CANCELLABLE.includes((await tx.get(ref)).data()?.status)) throw new Error('NOT_CANCELLABLE');
       tx.update(ref, { status: 'cancelled' });
       free.forEach(t => tx.delete(doc(db, 'slots', `${b.date}_${t}`)));
     });
