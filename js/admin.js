@@ -468,13 +468,26 @@ const ACTION_BUTTONS = {
   pay: ['btn-complete', 'fa-indian-rupee-sign', 'Take Payment'],
   no_show: ['btn-undo', 'fa-user-xmark', 'No-show'],
   cancel: ['btn-undo', 'fa-ban', 'Cancel Booking'],
-  adjust: ['btn-call', 'fa-star', 'Adjust Points']
+  adjust: ['btn-call', 'fa-star', 'Adjust Points'],
+  // Recovery from a mis-tap
+  undo_arrived: ['btn-undo', 'fa-rotate-left', 'Undo Arrived'],
+  undo_no_show: ['btn-undo', 'fa-rotate-left', 'Undo No-show'],
+  reinstate: ['btn-undo', 'fa-rotate-left', 'Reinstate Booking']
+};
+
+// The status each of the simple buttons moves a booking to
+const MOVE_TO = {
+  arrived: 'arrived',
+  no_show: 'no_show',
+  undo_arrived: 'confirmed',
+  undo_no_show: 'confirmed'
 };
 
 const CANCELLABLE = ['confirmed', 'arrived', 'no_show'];
 
 // Statuses each button may move a booking from
 const MOVES_FROM = {
+  confirmed: ['arrived', 'no_show'],
   arrived: ['confirmed', 'no_show'],
   no_show: ['confirmed', 'arrived']
 };
@@ -483,9 +496,10 @@ function actionsFor(b) {
   const actions = [];
   const due = b.date <= todayStr();  // nothing to mark on a future booking
   if (b.status === 'confirmed' && due) actions.push('arrived', 'no_show');
-  if (b.status === 'arrived') actions.push('pay', 'no_show');
-  if (b.status === 'no_show') actions.push('arrived');  // turned up after all
+  if (b.status === 'arrived') actions.push('pay', 'no_show', 'undo_arrived');
+  if (b.status === 'no_show') actions.push('arrived', 'undo_no_show');  // turned up after all, or a mis-tap
   if (CANCELLABLE.includes(b.status)) actions.push('cancel');
+  if (b.status === 'cancelled' && b.date >= todayStr()) actions.push('reinstate');
   if (b.customerUid && staffRole === 'manager') actions.push('adjust');
   return actions;
 }
@@ -568,7 +582,8 @@ function createBookingCard(b) {
       if (action === 'pay') openPayModal(b, quote);
       else if (action === 'adjust') openAdjustModal(b);
       else if (action === 'cancel') cancelBooking(b, btn);
-      else setStatus(b.bookingId, action, btn);
+      else if (action === 'reinstate') reinstateBooking(b, btn);
+      else setStatus(b.bookingId, MOVE_TO[action], btn);
     });
   });
 
@@ -601,7 +616,7 @@ async function setStatus(bookingId, status, btn) {
 // Frees the time slots. Points asked for on the booking are released with it.
 
 async function cancelBooking(b, btn) {
-  if (!confirm(`Cancel ${b.name}'s booking on ${formatDate(b.date)} at ${formatTime(b.time)}? This cannot be undone.`)) return;
+  if (!confirm(`Cancel ${b.name}'s booking on ${formatDate(b.date)} at ${formatTime(b.time)}? You can reinstate it later if the times are still free.`)) return;
   btn.disabled = true;
   try {
     // Never free a time that another live booking is using
@@ -627,6 +642,40 @@ async function cancelBooking(b, btn) {
     btn.disabled = false;
     alert('Could not cancel. Refresh and try again.');
   }
+}
+
+// Undo a cancel. Takes the time slots back, and refuses if anyone has booked them since.
+async function reinstateBooking(b, btn) {
+  btn.disabled = true;
+  try {
+    const pkg = Object.values(PACKAGES).find(p => p.name === b.package);
+    await runTransaction(db, async tx => {
+      const ref = doc(db, 'bookings', b.bookingId);
+      if ((await tx.get(ref)).data()?.status !== 'cancelled') throw new Error('CHANGED');
+
+      const slotRefs = (b.windowSlots || []).map(t => doc(db, 'slots', `${b.date}_${t}`));
+      const taken = (await Promise.all(slotRefs.map(r => tx.get(r)))).some(s => s.exists());
+      if (taken) throw new Error('SLOT_TAKEN');
+
+      slotRefs.forEach((r, i) => tx.set(r, {
+        date: b.date,
+        time: b.windowSlots[i],
+        duration: pkg?.duration || 15,
+        package: b.package,
+        booked: true
+      }));
+      tx.update(ref, { status: 'confirmed' });
+    });
+  } catch (e) {
+    console.error(e);
+    btn.disabled = false;
+    alert(e.message === 'SLOT_TAKEN'
+      ? 'Someone has booked that time since. This booking cannot be reinstated.'
+      : e.message === 'CHANGED'
+        ? 'This booking was changed somewhere else. The list will refresh.'
+        : 'Could not reinstate. Refresh and try again.');
+  }
+  await loadAllBookings(true);
 }
 
 // ── TAKE PAYMENT ─────────────────────────────

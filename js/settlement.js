@@ -68,6 +68,7 @@ export async function takePayment(db, { bookingId, method, expectedDue, expected
       name: booking.name || '',
       email: booking.email || '',
       phone: booking.phone || '',
+      lastBookingId: bookingId,   // firestore.rules ties the balance change to this booking
       updatedAt: now
     }, { merge: true });
 
@@ -89,7 +90,7 @@ export async function adjustPoints(db, { uid, bookingId, points, reason, staffUi
     if (balance < 0) throw new Error('NEGATIVE_BALANCE');
 
     const now = new Date().toISOString();
-    tx.set(accountRef, { balance, updatedAt: now }, { merge: true });
+    tx.set(accountRef, { balance, lastEntryId: entryRef.id, updatedAt: now }, { merge: true });
     tx.set(entryRef, { type: 'adjust', points, reason, bookingId, by: staffUid, at: now });
   });
 }

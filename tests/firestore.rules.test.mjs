@@ -130,29 +130,123 @@ test('signed-in non-staff cannot use staff powers', async () => {
   await assertFails(setDoc(doc(as('eve'), 'blocks/b1'), { date: '2027-01-05' }));
 });
 
+const paid = (extra = {}) => ({
+  status: 'completed', paymentMethod: 'Cash', amountPaid: 399, lapsAdded: 0,
+  pointsRedeemed: 0, pointsEarned: 50, completedAt: '2027-01-05T10:00:00.000Z',
+  completedBy: 'sam', ...extra
+});
+
+const arrived = () => seed({
+  'bookings/FP-9': booking({ bookingId: 'FP-9', customerUid: 'cara', status: 'arrived' })
+});
+
+// What takePayment in js/settlement.js writes, as one batch
+const payBatch = (db, { booking: b = paid(), account, entries }) => {
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'bookings/FP-9'), b);
+  if (account) batch.set(doc(db, 'loyalty/cara'), account, { merge: true });
+  for (const [id, entry] of Object.entries(entries || {})) {
+    batch.set(doc(db, `loyalty/cara/ledger/${id}`), entry);
+  }
+  return batch.commit();
+};
+
+const earnEntry = (extra = {}) => ({ type: 'earn', points: 50, bookingId: 'FP-9', by: 'sam', at: 'now', ...extra });
+
 test('staff can run the dashboard', async () => {
   const db = as('sam');
   await assertSucceeds(getDocs(collection(db, 'bookings')));
-  await assertSucceeds(updateDoc(doc(db, 'bookings/FP-9'), { status: 'completed' }));
+  await assertSucceeds(updateDoc(doc(db, 'bookings/FP-9'), { status: 'arrived' }));
   await assertSucceeds(setDoc(doc(db, 'bookings/FP-WI-1'),
     booking({ bookingId: 'FP-WI-1', walkin: true, paymentMethod: 'Cash', email: '' })));
   await assertSucceeds(setDoc(doc(db, 'blocks/b1'), { date: '2027-01-05' }));
   await assertSucceeds(deleteDoc(doc(db, 'blocks/b1')));
 });
 
+test('staff can undo a mis-tap: arrived, no-show and cancelled all go back to confirmed', async () => {
+  for (const status of ['arrived', 'no_show', 'cancelled']) {
+    await seed({ 'bookings/FP-9': booking({ bookingId: 'FP-9', customerUid: 'cara', status }) });
+    await assertSucceeds(updateDoc(doc(as('sam'), 'bookings/FP-9'), { status: 'confirmed' }));
+  }
+});
+
+test('staff cannot mark a booking paid without taking payment', async () => {
+  await assertFails(updateDoc(doc(as('sam'), 'bookings/FP-9'), { status: 'completed' }));           // not arrived
+  await arrived();
+  await assertFails(updateDoc(doc(as('sam'), 'bookings/FP-9'), { status: 'completed' }));           // no payment fields
+  await assertFails(updateDoc(doc(as('sam'), 'bookings/FP-9'), paid({ pointsEarned: 99999 })));
+  await assertFails(updateDoc(doc(as('sam'), 'bookings/FP-9'), paid({ amountPaid: -5 })));
+  await assertFails(updateDoc(doc(as('sam'), 'bookings/FP-9'), paid({ completedBy: 'mia' })));
+  await assertFails(updateDoc(doc(as('sam'), 'bookings/FP-9'), { status: 'confirmed', total: 1 })); // other fields
+  // Points claimed on the booking need the matching balance change
+  await assertFails(updateDoc(doc(as('sam'), 'bookings/FP-9'), paid()));
+});
+
+test('taking payment: booking, balance and ledger move together', async () => {
+  await arrived();
+  const db = as('sam');
+  await assertSucceeds(payBatch(db, {
+    account: { balance: 250, lifetimeEarned: 50, lastBookingId: 'FP-9', updatedAt: 'now' },
+    entries: { 'FP-9_earn': earnEntry() }
+  }));
+});
+
+test('taking payment: redeeming 500 points', async () => {
+  await seed({
+    'bookings/FP-9': booking({ bookingId: 'FP-9', customerUid: 'cara', status: 'arrived', pointsRequested: 500 }),
+    'loyalty/cara': { balance: 600 }
+  });
+  await assertSucceeds(payBatch(as('sam'), {
+    booking: paid({ lapsAdded: 5, pointsRedeemed: 500 }),
+    account: { balance: 150, lifetimeEarned: 50, lastBookingId: 'FP-9', updatedAt: 'now' },
+    entries: {
+      'FP-9_earn': earnEntry(),
+      'FP-9_redeem': { type: 'redeem', points: -500, bookingId: 'FP-9', by: 'sam', at: 'now' }
+    }
+  }));
+});
+
+test('taking payment: balance must match what the booking says', async () => {
+  await arrived();
+  await assertFails(payBatch(as('sam'), {
+    account: { balance: 9999, lifetimeEarned: 50, lastBookingId: 'FP-9', updatedAt: 'now' },
+    entries: { 'FP-9_earn': earnEntry() }
+  }));
+});
+
+test('staff cannot write a balance or ledger entry on their own', async () => {
+  const db = as('sam');
+  await assertFails(updateDoc(doc(db, 'loyalty/cara'), { balance: 100000 }));
+  await assertFails(setDoc(doc(db, 'loyalty/cara'), { balance: 100000, lastBookingId: 'FP-9' }, { merge: true }));
+  await assertFails(setDoc(doc(db, 'loyalty/cara/ledger/FP-9_earn'), earnEntry({ points: 99999 })));
+  await assertFails(setDoc(doc(db, 'loyalty/cara/ledger/FP-9_earn'), earnEntry()));  // booking not paid
+});
+
+test('a payment cannot be replayed to credit the balance twice', async () => {
+  await seed({ 'bookings/FP-9': booking({ bookingId: 'FP-9', customerUid: 'cara', ...paid() }) });
+  await assertFails(setDoc(doc(as('sam'), 'loyalty/cara'),
+    { balance: 250, lifetimeEarned: 50, lastBookingId: 'FP-9' }, { merge: true }));
+});
+
 test('a paid booking is locked, even for staff', async () => {
-  await assertSucceeds(updateDoc(doc(as('sam'), 'bookings/FP-9'), { status: 'completed' }));
+  await seed({ 'bookings/FP-9': booking({ bookingId: 'FP-9', customerUid: 'cara', ...paid() }) });
   await assertFails(updateDoc(doc(as('sam'), 'bookings/FP-9'), { status: 'confirmed' }));
   await assertFails(updateDoc(doc(as('mia'), 'bookings/FP-9'), { amountPaid: 0 }));
 });
 
 test('ledger is append only and corrections need a manager with a reason', async () => {
-  const entry = (extra) => ({ points: 10, by: 'sam', ...extra });
-  await assertSucceeds(setDoc(doc(as('sam'), 'loyalty/cara/ledger/FP-9_earn'), entry({ type: 'earn' })));
-  await assertFails(updateDoc(doc(as('sam'), 'loyalty/cara/ledger/FP-9_earn'), { points: 99 }));
-  await assertFails(deleteDoc(doc(as('mia'), 'loyalty/cara/ledger/FP-9_earn')));
-  await assertFails(setDoc(doc(as('sam'), 'loyalty/cara/ledger/a1'), entry({ type: 'adjust', reason: 'x' })));
-  await assertFails(setDoc(doc(as('mia'), 'loyalty/cara/ledger/a2'), entry({ type: 'adjust', by: 'mia' })));
-  await assertSucceeds(setDoc(doc(as('mia'), 'loyalty/cara/ledger/a3'),
-    entry({ type: 'adjust', by: 'mia', reason: 'goodwill' })));
+  const adjust = (extra) => ({ type: 'adjust', points: 10, by: 'mia', at: 'now', ...extra });
+  const correct = (db, id, entry) => {
+    const batch = writeBatch(db);
+    batch.set(doc(db, `loyalty/cara/ledger/${id}`), entry);
+    batch.set(doc(db, 'loyalty/cara'), { balance: 200 + entry.points, lastEntryId: id }, { merge: true });
+    return batch.commit();
+  };
+  await assertFails(correct(as('sam'), 'a1', adjust({ by: 'sam', reason: 'x' })));   // not a manager
+  await assertFails(correct(as('mia'), 'a2', adjust()));                              // no reason
+  await assertSucceeds(correct(as('mia'), 'a3', adjust({ reason: 'goodwill' })));
+  await assertFails(updateDoc(doc(as('mia'), 'loyalty/cara/ledger/a3'), { points: 99 }));
+  await assertFails(deleteDoc(doc(as('mia'), 'loyalty/cara/ledger/a3')));
+  // The same entry cannot be used again to move the balance
+  await assertFails(setDoc(doc(as('mia'), 'loyalty/cara'), { balance: 220, lastEntryId: 'a3' }, { merge: true }));
 });

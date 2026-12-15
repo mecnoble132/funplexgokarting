@@ -42,6 +42,102 @@ service cloud.firestore {
       return value is int && value >= 0;
     }
 
+    function loyaltyDoc(uid) {
+      return /databases/$(database)/documents/loyalty/$(uid);
+    }
+
+    function bookingDoc(id) {
+      return /databases/$(database)/documents/bookings/$(id);
+    }
+
+    // The one way a booking becomes 'completed': staff take payment from an
+    // arrived booking. Whatever points it records must be matched by the
+    // loyalty account written in the same batch (see validAccount).
+    function isPayment(id) {
+      let before = resource.data;
+      let after = request.resource.data;
+      return before.status == 'arrived'
+        && after.status == 'completed'
+        && after.diff(before).affectedKeys().hasOnly([
+          'status', 'paymentMethod', 'amountPaid', 'lapsAdded',
+          'pointsRedeemed', 'pointsEarned', 'completedAt', 'completedBy'
+        ])
+        && after.paymentMethod in ['Cash', 'UPI']
+        && after.amountPaid is int && after.amountPaid >= 0 && after.amountPaid <= 100000
+        && after.completedBy == request.auth.uid
+        && isShortText(after.completedAt, 40)
+        // Keep these in step with js/points.js
+        && after.pointsRedeemed in [0, 500]
+        && after.lapsAdded == (after.pointsRedeemed == 500 ? 5 : 0)
+        && after.pointsEarned in [0, 50, 100]
+        && ((after.pointsRedeemed == 0 && after.pointsEarned == 0)
+          || ('customerUid' in before
+            && getAfter(loyaltyDoc(before.customerUid)).data.get('lastBookingId', '') == id));
+    }
+
+    // A loyalty balance changes only with a matching paid booking (any staff)
+    // or a new 'adjust' ledger entry (managers only)
+    function validAccount(uid) {
+      let n = request.resource.data;
+      let oldBalance = resource == null ? 0 : resource.data.get('balance', 0);
+      let oldLifetime = resource == null ? 0 : resource.data.get('lifetimeEarned', 0);
+      let change = n.balance - oldBalance;
+      return isStaff()
+        && n.keys().hasOnly([
+          'balance', 'lifetimeEarned', 'name', 'email', 'phone', 'updatedAt',
+          'lastBookingId', 'lastEntryId'
+        ])
+        && n.balance is int && n.balance >= 0
+        && n.get('lifetimeEarned', 0) is int
+        && ((n.get('lastBookingId', '') is string
+            && n.get('lastBookingId', '') != ''
+            && get(bookingDoc(n.lastBookingId)).data.status == 'arrived'
+            && getAfter(bookingDoc(n.lastBookingId)).data.status == 'completed'
+            && getAfter(bookingDoc(n.lastBookingId)).data.customerUid == uid
+            && change == getAfter(bookingDoc(n.lastBookingId)).data.pointsEarned
+              - getAfter(bookingDoc(n.lastBookingId)).data.pointsRedeemed
+            && n.get('lifetimeEarned', 0) - oldLifetime
+              == getAfter(bookingDoc(n.lastBookingId)).data.pointsEarned)
+          || (isManager()
+            && n.get('lastEntryId', '') is string
+            && n.get('lastEntryId', '') != ''
+            && !exists(/databases/$(database)/documents/loyalty/$(uid)/ledger/$(n.lastEntryId))
+            && getAfter(/databases/$(database)/documents/loyalty/$(uid)/ledger/$(n.lastEntryId)).data.type == 'adjust'
+            && change == getAfter(/databases/$(database)/documents/loyalty/$(uid)/ledger/$(n.lastEntryId)).data.points
+            && n.get('lifetimeEarned', 0) == oldLifetime));
+    }
+
+    function validLedgerEntry(uid, entryId) {
+      let e = request.resource.data;
+      return isStaff()
+        && e.keys().hasOnly(['type', 'points', 'bookingId', 'by', 'at', 'reason'])
+        && e.by == request.auth.uid
+        && e.points is int
+        && isShortText(e.at, 40)
+        && ((e.type == 'earn'
+            && e.points > 0
+            && entryId == e.bookingId + '_earn'
+            && getAfter(bookingDoc(e.bookingId)).data.status == 'completed'
+            && getAfter(bookingDoc(e.bookingId)).data.customerUid == uid
+            && e.points == getAfter(bookingDoc(e.bookingId)).data.pointsEarned)
+          || (e.type == 'redeem'
+            && e.points < 0
+            && entryId == e.bookingId + '_redeem'
+            && getAfter(bookingDoc(e.bookingId)).data.status == 'completed'
+            && getAfter(bookingDoc(e.bookingId)).data.customerUid == uid
+            && e.points == -getAfter(bookingDoc(e.bookingId)).data.pointsRedeemed)
+          || (e.type == 'adjust'
+            && isManager()
+            && e.points != 0
+            && e.reason is string && e.reason.size() > 0 && e.reason.size() <= 300));
+    }
+
+    // Staff move a booking between these. Payment goes through isPayment.
+    function isStatusMove() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['confirmed', 'arrived', 'no_show', 'cancelled'];
+    }
+
     // Keep the field list in step with the booking written by js/booking.js
     function validOnlineBooking(id) {
       let b = request.resource.data;
@@ -101,9 +197,16 @@ service cloud.firestore {
     match /bookings/{bookingId} {
       allow get: if isStaff() || ownsBooking();
       allow list: if isStaff() || ownsBooking();
-      allow create: if isStaff() || validOnlineBooking(bookingId);
+      // Staff create walk-ins, which start unpaid
+      allow create: if (isStaff()
+          && request.resource.data.status == 'confirmed'
+          && !('amountPaid' in request.resource.data)
+          && !('pointsEarned' in request.resource.data)
+          && !('pointsRedeemed' in request.resource.data))
+        || validOnlineBooking(bookingId);
       // A paid booking is locked for everyone. Corrections go in the ledger.
-      allow update: if (isStaff() && resource.data.status != 'completed')
+      allow update: if (isStaff() && resource.data.status != 'completed'
+          && (isStatusMove() || isPayment(bookingId)))
         || (ownsBooking()
           && resource.data.status == 'confirmed'
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pointsRequested'])
@@ -113,19 +216,13 @@ service cloud.firestore {
 
     match /loyalty/{uid} {
       allow read: if isOwner(uid) || isStaff();
-      allow create, update: if isStaff();
+      allow create, update: if validAccount(uid);
       allow delete: if false;
 
       // Append only. Manual corrections need a manager and a reason.
       match /ledger/{entryId} {
         allow read: if isOwner(uid) || isStaff();
-        allow create: if isStaff()
-          && request.resource.data.by == request.auth.uid
-          && (request.resource.data.type in ['earn', 'redeem']
-            || (request.resource.data.type == 'adjust'
-              && isManager()
-              && request.resource.data.reason is string
-              && request.resource.data.reason.size() > 0));
+        allow create: if validLedgerEntry(uid, entryId);
         allow update, delete: if false;
       }
     }
