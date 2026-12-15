@@ -313,7 +313,7 @@ function applyDateFilter() {
 }
 
 // ── LOAD TODAY'S BOOKINGS ────────────────────
-// Live, so a customer ticking "use points" at the counter changes the amount due
+// Live, so a customer tapping "use points" at the counter shows up straight away
 
 function stopListening() {
   if (stopTodayListener) stopTodayListener();
@@ -515,12 +515,11 @@ function createBookingCard(b) {
   let money;
   if (isCompleted) {
     money = detail('Collected', `₹${b.amountPaid ?? b.total}`)
-      + (b.pointsRedeemed ? detail('Points used', `${b.pointsRedeemed} (₹${b.discount} off)`) : '')
+      + (b.lapsAdded ? detail('Free laps', `${b.lapsAdded} (${b.pointsRedeemed} points)`) : '')
       + (b.pointsEarned ? detail('Points added', b.pointsEarned) : '');
   } else if (isOpen) {
-    money = detail('Bill', `₹${quote.bill}`)
-      + (b.customerUid ? detail('Points balance', balance) : '')
-      + (quote.redeem ? detail('Points discount', `−₹${quote.discount} (${quote.redeem} points)`) : '')
+    money = (b.customerUid ? detail('Points balance', balance) : '')
+      + (quote.laps ? detail('Give free laps', `+${quote.laps} laps, one rider`, 'amount-due') : '')
       + detail('Amount due', `₹${quote.due}`, 'amount-due');
   } else {
     money = detail('Total', `₹${b.total}`);
@@ -635,10 +634,10 @@ async function cancelBooking(b, btn) {
 let paying = null;  // { bookingId, due }
 
 function openPayModal(b, quote) {
-  paying = { bookingId: b.bookingId, due: quote.due };
+  paying = { bookingId: b.bookingId, due: quote.due, redeem: quote.redeem };
   $('pay-name').textContent = b.name;
   $('pay-bill').textContent = `₹${quote.bill}`;
-  $('pay-discount').textContent = quote.redeem ? `−₹${quote.discount} (${quote.redeem} points)` : 'None';
+  $('pay-laps').textContent = quote.laps ? `${quote.laps} laps (${quote.redeem} points)` : 'None';
   $('pay-due').textContent = `₹${quote.due}`;
   $('pay-earn').textContent = b.customerUid ? quote.earn : 'None (booked without sign-in)';
   $('pay-warning').textContent = quote.warning;
@@ -667,6 +666,7 @@ async function pay(method) {
       bookingId: paying.bookingId,
       method,
       expectedDue: paying.due,
+      expectedRedeem: paying.redeem,
       staffUid: auth.currentUser.uid,
       packages: PACKAGES
     });
@@ -675,7 +675,7 @@ async function pay(method) {
     console.error(e);
     // Buttons stay disabled for these two: the figure on screen is stale
     if (e.message === 'AMOUNT_CHANGED') {
-      showPayError('The amount changed. Close this and check the new amount.');
+      showPayError('The amount or free laps changed. Close this and check the booking.');
     } else if (e.message === 'ALREADY_PAID') {
       showPayError('This booking is already paid or no longer marked as arrived.');
     } else {

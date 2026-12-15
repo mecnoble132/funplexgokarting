@@ -1,11 +1,11 @@
 // ============================================
 //  TAKING PAYMENT AND MOVING POINTS (staff page)
 //  Nothing stored by the customer's browser is trusted for money: the bill is
-//  recalculated from the price list and points are limited by the real balance.
+//  recalculated from the price list and free laps need the points in the balance.
 // ============================================
 
 import { doc, collection, runTransaction } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
-import { BLOCK_POINTS, redeemablePoints, discountFor, pointsEarned } from './points.js';
+import { REWARD_LAPS, redeemablePoints, pointsForPackage } from './points.js';
 
 export function quoteFor(booking, balance, packages) {
   const pkg = Object.values(packages).find(p => p.name === booking.package);
@@ -16,17 +16,16 @@ export function quoteFor(booking, balance, packages) {
   const bill = known ? pkg.price * riders : Number(booking.total) || 0;
   const earnsPoints = known && !!booking.customerUid;
 
-  const asked = Math.floor((Number(booking.pointsRequested) || 0) / BLOCK_POINTS) * BLOCK_POINTS;
-  const redeem = earnsPoints ? Math.max(0, Math.min(asked, redeemablePoints(balance, bill))) : 0;
-  const discount = discountFor(redeem);
-  const due = bill - discount;
+  const asked = Number(booking.pointsRequested) || 0;
+  const reward = earnsPoints ? redeemablePoints(balance) : 0;
+  const redeem = reward && asked >= reward ? reward : 0;
 
   return {
     bill,
     redeem,
-    discount,
-    due,
-    earn: earnsPoints ? pointsEarned(due) : 0,
+    laps: redeem ? REWARD_LAPS : 0,
+    due: bill,
+    earn: earnsPoints ? pointsForPackage(booking.package) : 0,
     warning: !known
       ? 'Unknown package. Check the price before collecting.'
       : Number(booking.total) !== bill
@@ -36,8 +35,8 @@ export function quoteFor(booking, balance, packages) {
 }
 
 // One transaction, so a double tap or a second device cannot credit twice.
-// Throws ALREADY_PAID, or AMOUNT_CHANGED if the figure shown is out of date.
-export async function takePayment(db, { bookingId, method, expectedDue, staffUid, packages }) {
+// Throws ALREADY_PAID, or AMOUNT_CHANGED if the figures shown are out of date.
+export async function takePayment(db, { bookingId, method, expectedDue, expectedRedeem, staffUid, packages }) {
   await runTransaction(db, async tx => {
     const bookingRef = doc(db, 'bookings', bookingId);
     const booking = (await tx.get(bookingRef)).data();
@@ -47,14 +46,14 @@ export async function takePayment(db, { bookingId, method, expectedDue, staffUid
     const accountRef = uid ? doc(db, 'loyalty', uid) : null;
     const account = uid ? (await tx.get(accountRef)).data() || {} : {};
     const quote = quoteFor(booking, account.balance || 0, packages);
-    if (quote.due !== expectedDue) throw new Error('AMOUNT_CHANGED');
+    if (quote.due !== expectedDue || quote.redeem !== expectedRedeem) throw new Error('AMOUNT_CHANGED');
 
     const now = new Date().toISOString();
     tx.update(bookingRef, {
       status: 'completed',
       paymentMethod: method,
       amountPaid: quote.due,
-      discount: quote.discount,
+      lapsAdded: quote.laps,
       pointsRedeemed: quote.redeem,
       pointsEarned: quote.earn,
       completedAt: now,

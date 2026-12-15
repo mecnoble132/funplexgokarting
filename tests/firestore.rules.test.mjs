@@ -107,6 +107,11 @@ test('customer cannot change points on a paid booking', async () => {
   await assertFails(updateDoc(doc(as('cara'), 'bookings/FP-9'), { pointsRequested: 100 }));
 });
 
+test('customer cannot change points after arriving', async () => {
+  await seed({ 'bookings/FP-9': booking({ bookingId: 'FP-9', customerUid: 'cara', status: 'arrived' }) });
+  await assertFails(updateDoc(doc(as('cara'), 'bookings/FP-9'), { pointsRequested: 500 }));
+});
+
 test('customer can see own balance but never change it', async () => {
   await assertSucceeds(getDoc(doc(as('cara'), 'loyalty/cara')));
   await assertFails(getDoc(doc(as('eve'), 'loyalty/cara')));

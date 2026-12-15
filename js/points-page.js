@@ -23,8 +23,8 @@ import {
   IN_APP_BROWSER,
   redeemablePoints,
   reservedPoints,
-  discountFor,
-  isUpcoming
+  isUpcoming,
+  REWARD_LAPS
 } from './points.js';
 import { escapeHtml } from './escape-html.js';
 
@@ -125,26 +125,26 @@ function renderBookings() {
 function bookingCard(b) {
   const total = Number(b.total) || 0;
   const available = Math.max(0, balance - reservedPoints(bookings, b.bookingId));
-  const used = Math.min(b.pointsRequested || 0, redeemablePoints(available, total));
-  const spendable = redeemablePoints(available, total);
+  const spendable = redeemablePoints(available);
+  const used = spendable && b.pointsRequested >= spendable ? spendable : 0;
 
   const card = document.createElement('div');
   card.className = 'points-card';
   card.innerHTML = `
     <strong>${escapeHtml(b.package)}</strong><br>
     ${escapeHtml(formatDate(b.date))} at ${escapeHtml(b.time)} · ${escapeHtml(b.bookingId)}<br>
-    ${used
-      ? `Using ${used} points. <strong>Pay at venue: ₹${total - discountFor(used)}</strong>`
-      : `Pay at venue: ₹${total}`}
+    Pay at venue: ₹${total}
+    ${used ? `<br><strong>+${REWARD_LAPS} free laps</strong> for ${used} points` : ''}
     ${!used && b.pointsRequested > 0
       ? `<br>You asked to use ${escapeHtml(b.pointsRequested)} points here, but your other bookings or balance do not leave enough.`
       : ''}
   `;
 
-  // Offer to remove points, or to add them (again, if more can now be used)
+  // Locked once staff mark the rider as arrived, so the laps given match the points taken
+  if (b.status !== 'confirmed') return card;
   if (b.pointsRequested > 0) card.append(button('Remove points', () => setPoints(b.bookingId, 0)));
-  if (spendable > used) {
-    card.append(button(`Use ${spendable} points (₹${discountFor(spendable)} off)`,
+  if (spendable && !used) {
+    card.append(button(`Use ${spendable} points for ${REWARD_LAPS} extra laps`,
       () => setPoints(b.bookingId, spendable)));
   }
   return card;
@@ -169,12 +169,12 @@ async function setPoints(bookingId, points) {
     await updateDoc(doc(db, 'bookings', bookingId), { pointsRequested: points });
   } catch (e) {
     console.error(e);
-    showError('Could not change this booking. If you have already paid, it is locked.');
+    showError('Could not change this booking. It is locked once you have checked in.');
   }
 }
 
 function renderHistory(entries) {
-  const labels = { earn: 'Earned from a ride', redeem: 'Used for a discount', adjust: 'Correction' };
+  const labels = { earn: 'Earned from a ride', redeem: 'Used for free laps', adjust: 'Correction' };
   entries.sort((a, b) => String(b.at).localeCompare(String(a.at)));
 
   $('points-history').innerHTML = entries.length

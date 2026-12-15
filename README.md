@@ -29,6 +29,8 @@ Points are switched off (`LOYALTY_ENABLED = false` in `js/points.js`). Before sw
 4. Give at least one person the `manager` role in `staff/<UID>`, so mistakes can be corrected.
 5. Set `LOYALTY_ENABLED = true` and publish the website.
 
-Customers see their balance and history on `points.html`, and can put points on a booking there until staff take payment. A QR code to that page at the counter helps.
+The ₹399 ride earns 50 points and every other ride 100, once per paid booking. 500 points give 5 extra laps to one rider. The numbers are in `js/points.js`.
 
-At the venue: **Arrived**, then **Take Payment** after the ride. **Cancel Booking** frees the time slot. A paid booking cannot be edited; a manager corrects points with **Adjust Points**.
+Customers see their balance and history on `points.html`, and can put points on a booking there until staff tap **Arrived**. A QR code to that page at the counter helps.
+
+At the venue: **Arrived** (if the card says **Give free laps**, add them to this ride), then **Take Payment** after the ride. **Cancel Booking** frees the time slot. A paid booking cannot be edited; a manager corrects points with **Adjust Points**.

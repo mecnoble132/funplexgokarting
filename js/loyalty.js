@@ -24,8 +24,8 @@ import {
   IN_APP_BROWSER,
   redeemablePoints,
   reservedPoints,
-  discountFor,
-  pointsEarned
+  pointsForPackage,
+  REWARD_LAPS
 } from './points.js';
 
 const $ = id => document.getElementById(id);
@@ -33,7 +33,6 @@ const $ = id => document.getElementById(id);
 let auth = null;
 let user = null;
 let available = null;   // null while loading, or if loading failed
-let total = 0;
 let onChange = () => {};
 
 export function initLoyalty(handleChange) {
@@ -62,18 +61,15 @@ export function initLoyalty(handleChange) {
 }
 
 // What this booking would cost and earn. Staff recheck all of it at payment.
-export function getQuote(billTotal) {
-  total = billTotal;
+export function getQuote(packageName) {
   const spend = user && available !== null && $('loyalty-use').checked
-    ? redeemablePoints(available, billTotal)
+    ? redeemablePoints(available)
     : 0;
-  const discount = discountFor(spend);
   return {
     uid: user ? user.uid : null,
     points: spend,
-    discount,
-    due: billTotal - discount,
-    earn: user ? pointsEarned(billTotal - discount) : 0
+    laps: spend ? REWARD_LAPS : 0,
+    earn: user && packageName ? pointsForPackage(packageName) : 0
   };
 }
 
@@ -89,9 +85,9 @@ export function renderLoyalty() {
   $('loyalty-user').textContent = user.email || user.displayName || '';
   $('loyalty-balance').textContent = available === null ? '…' : available;
 
-  const spendable = available === null ? 0 : redeemablePoints(available, total);
+  const spendable = available === null ? 0 : redeemablePoints(available);
   $('loyalty-use-row').hidden = spendable === 0;
-  $('loyalty-use-label').textContent = `Use ${spendable} points (₹${discountFor(spendable)} off)`;
+  $('loyalty-use-label').textContent = `Use ${spendable} points for ${REWARD_LAPS} extra laps`;
 }
 
 async function signIn() {
