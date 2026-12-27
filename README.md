@@ -21,13 +21,13 @@ npm test
 
 ## Loyalty points
 
-Points are switched on (`LOYALTY_ENABLED = true` in `js/points.js`). Before this reaches `main`:
+Points are switched off (`LOYALTY_ENABLED = false` in `js/points.js`). Before switching them on:
 
 1. Firebase console → Authentication → Sign-in method: turn on **Google**.
 2. Authentication → Settings → Authorised domains: add `funplex.in` and `www.funplex.in`.
 3. Publish the current `firestore.rules` (Firestore → Rules).
 4. Give at least one person the `manager` role in `staff/<UID>`, so mistakes can be corrected.
-5. Merge to `main` to publish the website. To switch points off again, set `LOYALTY_ENABLED = false`.
+5. Set `LOYALTY_ENABLED = true` and publish the website.
 
 **Publish `firestore.rules` before the website** whenever it changes. The rules hold their own copy of the price list: after changing a price or package in `js/booking.js` and `js/admin.js`, change it in `firestore.rules` too and publish, or payments from signed-in customers are refused.
 

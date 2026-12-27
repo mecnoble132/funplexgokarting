@@ -4,7 +4,7 @@
 
 // Master switch for the loyalty programme. Needs Google sign-in turned on and
 // firestore.rules published (see README).
-export const LOYALTY_ENABLED = true;
+export const LOYALTY_ENABLED = false;
 
 // Points are earned once per paid booking, whatever the number of riders
 export const STARTER_PACKAGE = '10 Laps — Adult Go-Kart';  // the ₹399 plan
