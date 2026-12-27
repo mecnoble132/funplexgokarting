@@ -2,9 +2,9 @@
 //  LOYALTY POINTS RULES — shared by booking and admin pages
 // ============================================
 
-// Keep false until the staff screen can apply points (Phase 2). Turning it on
-// earlier would promise customers free laps that staff cannot see.
-export const LOYALTY_ENABLED = false;
+// Master switch for the loyalty programme. Needs Google sign-in turned on and
+// firestore.rules published (see README).
+export const LOYALTY_ENABLED = true;
 
 // Points are earned once per paid booking, whatever the number of riders
 export const STARTER_PACKAGE = '10 Laps — Adult Go-Kart';  // the ₹399 plan
@@ -32,6 +32,31 @@ export function localToday() {
 // A booking that has not happened yet, so points can still be put on it
 export function isUpcoming(booking) {
   return ['confirmed', 'arrived'].includes(booking.status) && booking.date >= localToday();
+}
+
+// Today's other arrived bookings that may be using this customer's points.
+// Past unpaid ones are left out, as they are on the customer's own pages.
+export function arrivedElsewhere(booking, bookings) {
+  if (!booking.customerUid) return [];
+  // pointsHeld is missing on bookings marked arrived by an older page. Between
+  // two of those, the lower booking ID goes first.
+  const legacy = b => b.status === 'arrived' && b.pointsHeld === undefined;
+  return bookings.filter(other =>
+    other.customerUid === booking.customerUid
+    && other.bookingId !== booking.bookingId
+    && other.status === 'arrived'
+    && other.date >= localToday()
+    && !(legacy(booking) && legacy(other) && other.bookingId > booking.bookingId));
+}
+
+// Points to take for this booking. Once arrived, pointsHeld records what staff
+// were told to give, so payment never takes more than that. claimed = points
+// held by other bookings, used only while nothing is recorded.
+export function redeemFor(booking, balance, claimed = 0) {
+  const held = booking.status === 'arrived' ? booking.pointsHeld : undefined;
+  if (held !== undefined) return held > 0 && balance >= held ? held : 0;
+  const reward = redeemablePoints(balance - claimed);
+  return reward && (Number(booking.pointsRequested) || 0) >= reward ? reward : 0;
 }
 
 // Points already asked for on upcoming bookings, optionally leaving one out

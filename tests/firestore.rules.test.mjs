@@ -250,3 +250,44 @@ test('ledger is append only and corrections need a manager with a reason', async
   // The same entry cannot be used again to move the balance
   await assertFails(setDoc(doc(as('mia'), 'loyalty/cara'), { balance: 220, lastEntryId: 'a3' }, { merge: true }));
 });
+
+test('points need the full list price recorded as collected', async () => {
+  await arrived();
+  const pay = extra => payBatch(as('sam'), {
+    booking: paid(extra),
+    account: { balance: 200 + (extra.pointsEarned ?? 50), lifetimeEarned: extra.pointsEarned ?? 50, lastBookingId: 'FP-9', updatedAt: 'now' }
+  });
+  await assertFails(pay({ amountPaid: 0 }));
+  await assertFails(pay({ amountPaid: 398 }));
+  await assertFails(pay({ pointsEarned: 100 }));
+  await assertSucceeds(pay({}));
+});
+
+test('staff cannot create a booking for a points account', async () => {
+  await assertFails(setDoc(doc(as('sam'), 'bookings/FP-WI-2'),
+    booking({ bookingId: 'FP-WI-2', walkin: true, customerUid: 'cara' })));
+});
+
+test('pointsHeld is set only on arrival, and only for requested points', async () => {
+  const ref = doc(as('sam'), 'bookings/FP-9');
+  await assertFails(updateDoc(ref, { status: 'no_show', pointsHeld: 0 }));
+  await assertFails(updateDoc(ref, { status: 'arrived', pointsHeld: 500 }));   // not requested
+  await assertSucceeds(updateDoc(ref, { status: 'arrived', pointsHeld: 0 }));
+  await assertFails(updateDoc(ref, { pointsHeld: 500 }));
+});
+
+test('points are redeemed only if requested and held', async () => {
+  const redeem = async extra => {
+    await seed({
+      'bookings/FP-9': booking({ bookingId: 'FP-9', customerUid: 'cara', status: 'arrived', ...extra }),
+      'loyalty/cara': { balance: 600 }
+    });
+    return payBatch(as('sam'), {
+      booking: paid({ lapsAdded: 5, pointsRedeemed: 500 }),
+      account: { balance: 150, lifetimeEarned: 50, lastBookingId: 'FP-9', updatedAt: 'now' }
+    });
+  };
+  await assertFails(redeem({}));
+  await assertFails(redeem({ pointsRequested: 500, pointsHeld: 0 }));
+  await assertSucceeds(redeem({ pointsRequested: 500, pointsHeld: 500 }));
+});

@@ -6,6 +6,8 @@ import { firebaseConfig } from './firebase-config.js';
 import { normalizePhone } from './phone.js';
 import { escapeHtml } from './escape-html.js';
 import { quoteFor, takePayment, adjustPoints } from './settlement.js';
+import { REWARD_POINTS, arrivedElsewhere, redeemFor } from './points.js';
+import { overlapsAny } from './slot-overlap.js';
 import {
   getAuth,
   signInWithEmailAndPassword,
@@ -68,14 +70,15 @@ function getWindowSlots(startTime, duration, count) {
 }
 
 let autoRefreshInterval = null;
-let stopTodayListener = null;
-let todayBookings = [];
+let stopBookingsListener = null;  // null when not listening
 let allBookings = [];
-let todaySnapshot = 0;      // only the newest today-list snapshot may render
-let todayWaiting = [];      // callers waiting for the today list
-let allLoad = 0;            // only the newest All Bookings load may render
+let loaded = false;         // true once the listener has delivered bookings
+let renderTimer = null;
+let waiting = [];           // callers waiting for the first render
 let staffRole = 'staff';
-const balances = new Map();  // customer uid -> points balance
+const balances = new Map();      // customer uid -> points balance, if loaded
+const balanceListeners = new Map();  // customer uid -> unsubscribe
+const failedBalances = new Set();
 
 // ── DOM ──────────────────────────────────────
 
@@ -147,10 +150,8 @@ onAuthStateChanged(auth, async user => {
 function showLoginScreen() {
   if (autoRefreshInterval) clearInterval(autoRefreshInterval);
   stopListening();
-  settleToday();
-  todayBookings = [];
+  settleWaiting();
   allBookings = [];
-  balances.clear();
   $('pay-modal').classList.add('hidden');
   $('adjust-modal').classList.add('hidden');
   ['today-list', 'all-list', 'blocks-list'].forEach(id => { $(id).innerHTML = ''; });
@@ -169,8 +170,7 @@ $('logout-btn').addEventListener('click', () => {
 
 async function initDashboard() {
   setDashDate();
-  await loadTodayBookings();
-  await loadAllBookings();
+  await watchBookings();
   await loadBlocks();
   if (auth.currentUser) startAutoRefresh();
 }
@@ -178,31 +178,32 @@ async function initDashboard() {
 function startAutoRefresh() {
   // Clear any existing interval first
   if (autoRefreshInterval) clearInterval(autoRefreshInterval);
-  // Auto-refresh every 60 seconds silently
+  // Bookings and balances arrive live, so this costs no reads: it moves the
+  // lists on at midnight, retries failed balances and reconnects a dropped listener
   autoRefreshInterval = setInterval(async () => {
-    await refreshDashboard(true); // silent = true, no loading spinner
+    failedBalances.forEach(stopWatchingBalance);
+    if (stopBookingsListener) renderBookings();
+    else await watchBookings(true);
+    await loadBlocks(true);
+    showRefreshedAt();
   }, 60000);
 }
 
-async function refreshDashboard(silent = false) {
+// The Refresh button reads everything again
+async function refreshDashboard() {
   const btn = $('refresh-btn');
-  if (btn && !silent) {
-    btn.disabled = true;
-    btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Refreshing...';
-  }
-  await loadTodayBookings(silent);
-  await loadAllBookings(silent);
-  await loadBlocks(silent);
-  if (btn && !silent) {
-    btn.disabled = false;
-    btn.innerHTML = '<i class="fa-solid fa-rotate"></i> Refresh';
-    // Show last refreshed time
-    const now = new Date();
-    $('last-refreshed').textContent = `Last refreshed: ${now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`;
-  } else if (btn) {
-    const now = new Date();
-    $('last-refreshed').textContent = `Last refreshed: ${now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`;
-  }
+  btn.disabled = true;
+  btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Refreshing...';
+  await watchBookings();
+  await loadBlocks();
+  btn.disabled = false;
+  btn.innerHTML = '<i class="fa-solid fa-rotate"></i> Refresh';
+  showRefreshedAt();
+}
+
+function showRefreshedAt() {
+  const now = new Date();
+  $('last-refreshed').textContent = `Last refreshed: ${now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`;
 }
 
 function setDashDate() {
@@ -312,121 +313,120 @@ function applyDateFilter() {
   empty.classList.toggle('hidden', cards.length > 0);
 }
 
-// ── LOAD TODAY'S BOOKINGS ────────────────────
-// Live, so a customer tapping "use points" at the counter shows up straight away
+// ── LOAD BOOKINGS ────────────────────────────
+// One live listener feeds both lists. After the first load only changed
+// bookings are read, and a customer tapping "use points" shows up straight away.
 
 function stopListening() {
-  if (stopTodayListener) stopTodayListener();
-  stopTodayListener = null;
-  todaySnapshot++;  // a snapshot still loading balances must not render
+  if (stopBookingsListener) stopBookingsListener();
+  stopBookingsListener = null;
+  loaded = false;
+  clearTimeout(renderTimer);
+  renderTimer = null;
+  [...balanceListeners.keys()].forEach(stopWatchingBalance);
 }
 
-function settleToday() {
-  todayWaiting.splice(0).forEach(resolve => resolve());
+function settleWaiting() {
+  waiting.splice(0).forEach(resolve => resolve());
 }
 
-function loadTodayBookings(silent = false) {
-  const list = $('today-list');
-  const loading = $('today-loading');
-  const empty = $('today-empty');
-  if (!silent) loading.style.display = 'flex';
-
+function watchBookings(silent = false) {
+  if (!silent) {
+    $('today-loading').style.display = 'flex';
+    $('all-loading').style.display = 'flex';
+  }
   stopListening();
 
   // A later call replaces the listener, so whichever renders next answers everyone
   return new Promise(resolve => {
-    todayWaiting.push(resolve);
-    const fail = e => {
-      console.error(e);
-      loading.style.display = 'none';
-      list.innerHTML = '<p style="color:var(--gray); font-family:Rajdhani,sans-serif; padding:20px 0;">Error loading bookings.</p>';
-      settleToday();
-    };
-
-    const q = query(collection(db, 'bookings'), where('date', '==', todayStr()));
-    stopTodayListener = onSnapshot(q, async snap => {
-      const mine = ++todaySnapshot;
-      try {
-        const bookings = [];
-        snap.forEach(d => bookings.push({ ...d.data(), bookingId: d.id }));
-        await loadBalances(bookings);
-        if (mine !== todaySnapshot || !auth.currentUser) return;
-
-        // Sort by time descending — latest first
-        bookings.sort((a, b) => b.time.localeCompare(a.time));
-        todayBookings = bookings;
-
-        loading.style.display = 'none';
-        empty.classList.toggle('hidden', bookings.length > 0);
-        list.replaceChildren(...bookings.map(createBookingCard));
-        updateStats(bookings);
-
-        const search = $('search-input').value.trim();
-        if (search) applySearch(search);
-        settleToday();
-      } catch (e) {
-        if (mine === todaySnapshot) fail(e);
-      }
-    }, fail);
+    waiting.push(resolve);
+    stopBookingsListener = onSnapshot(collection(db, 'bookings'), snap => {
+      loaded = true;
+      allBookings = snap.docs.map(d => ({ ...d.data(), bookingId: d.id }));
+      renderBookings();
+    }, e => {
+      stopBookingsListener = null;
+      showLoadError(e);
+    });
   });
 }
 
-async function loadBalances(bookings) {
-  const uids = [...new Set(bookings.map(b => b.customerUid).filter(Boolean))];
-  await Promise.all(uids.map(async uid => {
-    const account = await getDoc(doc(db, 'loyalty', uid));
-    balances.set(uid, account.exists() ? account.data().balance || 0 : 0);
-  }));
+function showLoadError(e) {
+  console.error(e);
+  loaded = false;  // a late balance must not redraw over the message
+  ['today', 'all'].forEach(tab => {
+    $(`${tab}-loading`).style.display = 'none';
+    $(`${tab}-list`).innerHTML = '<p style="color:var(--gray); font-family:Rajdhani,sans-serif; padding:20px 0;">Error loading bookings.</p>';
+  });
+  settleWaiting();
 }
 
-// ── LOAD ALL BOOKINGS ────────────────────────
+// Balances are live too, so a correction made on another device shows at once.
+// Cards are drawn without waiting for them.
+function watchBalances(uids) {
+  [...balanceListeners.keys()].filter(uid => !uids.has(uid)).forEach(stopWatchingBalance);
+  uids.forEach(uid => {
+    if (balanceListeners.has(uid)) return;
+    balanceListeners.set(uid, onSnapshot(doc(db, 'loyalty', uid), account => {
+      // Offline, a missing cached document does not mean a zero balance
+      if (account.metadata.fromCache && !account.exists()) return;
+      balances.set(uid, account.exists() ? account.data().balance || 0 : 0);
+      scheduleRender();
+    }, e => {
+      console.error(e);
+      balances.delete(uid);
+      failedBalances.add(uid);  // retried by the timer
+      scheduleRender();
+    }));
+  });
+}
 
-async function loadAllBookings(silent = false) {
-  const list = $('all-list');
-  const loading = $('all-loading');
-  const empty = $('all-empty');
+function stopWatchingBalance(uid) {
+  balanceListeners.get(uid)?.();
+  balanceListeners.delete(uid);
+  failedBalances.delete(uid);
+  balances.delete(uid);
+}
 
-  if (!auth.currentUser) return;
-  const mine = ++allLoad;
+// Many balances arrive together; draw once for all of them
+function scheduleRender() {
+  if (renderTimer) return;
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
+    renderBookings();
+  }, 100);
+}
 
-  if (!silent) {
-    list.innerHTML = '';
-    empty.classList.add('hidden');
-    loading.style.display = 'flex';
-  }
+const isOpenBooking = b => b.status === 'confirmed' || b.status === 'arrived';
 
+function renderBookings() {
+  if (!loaded || !auth.currentUser) return;
   try {
-    const snap = await getDocs(collection(db, 'bookings'));
-    const bookings = [];
-    snap.forEach(d => bookings.push({ ...d.data(), bookingId: d.id }));
-    await loadBalances(bookings);
-    // Superseded by a newer load, or signed out while waiting
-    if (mine !== allLoad || !auth.currentUser) return;
+    // Only unpaid bookings show a balance
+    watchBalances(new Set(allBookings.filter(isOpenBooking).map(b => b.customerUid).filter(Boolean)));
 
     // Sort by date desc, then time desc — latest first
-    bookings.sort((a, b) => {
+    allBookings.sort((a, b) => {
       if (b.date !== a.date) return b.date.localeCompare(a.date);
       return b.time.localeCompare(a.time);
     });
+    const today = allBookings.filter(b => b.date === todayStr());
 
-    loading.style.display = 'none';
+    ['today', 'all'].forEach(tab => { $(`${tab}-loading`).style.display = 'none'; });
+    $('today-empty').classList.toggle('hidden', today.length > 0);
+    $('all-empty').classList.toggle('hidden', allBookings.length > 0);
+    $('today-list').replaceChildren(...today.map(createBookingCard));
+    $('all-list').replaceChildren(...allBookings.map(createBookingCard));
+    updateStats(today);
+    $('stat-total').textContent = allBookings.length;
 
-    empty.classList.toggle('hidden', bookings.length > 0);
-    list.replaceChildren(...bookings.map(createBookingCard));
-    allBookings = bookings;
-    updateRevenue();
-
-    // Total bookings stat
-    $('stat-total').textContent = bookings.length;
-
-    // Re-apply date filter and search after reload
+    // Re-apply search and date filter. The date filter goes last, as it checks both.
+    const search = $('search-input').value.trim();
+    if (search) applySearch(search);
     applyDateFilter();
-    const q = $('search-input').value.trim();
-    if (q) applySearch(q);
-
+    settleWaiting();
   } catch (e) {
-    console.error(e);
-    if (mine === allLoad) loading.style.display = 'none';
+    showLoadError(e);
   }
 }
 
@@ -443,9 +443,7 @@ function updateStats(bookings) {
 
 // Money collected today, whatever day the ride was booked for
 function updateRevenue() {
-  // The today list is live, so its copy of a booking wins
-  const latest = new Map([...allBookings, ...todayBookings].map(b => [b.bookingId, b]));
-  const revenue = [...latest.values()]
+  const revenue = allBookings
     .filter(b => b.status === 'completed')
     // Older completed bookings have no completedAt and only a total
     .filter(b => (b.completedAt ? new Date(b.completedAt).toLocaleDateString('en-CA') : b.date) === todayStr())
@@ -511,13 +509,43 @@ function detail(label, value, extraClass = '') {
   </div>`;
 }
 
+// Points that today's other arrived bookings are holding for this customer
+function claimsFor(booking, bookings = allBookings) {
+  const others = arrivedElsewhere(booking, bookings)
+    .filter(o => quoteFor(o, REWARD_POINTS, PACKAGES).redeem);
+  return { points: others.length * REWARD_POINTS, ids: others.map(o => o.bookingId) };
+}
+
+// What staff need to know about free laps that are not simply "give them"
+function lapsNote(b, balance, claims, quote) {
+  if (b.status === 'arrived' && b.pointsHeld > 0 && !quote.redeem) {
+    return 'Free laps were recorded, but the balance is now too low. No points will be taken.';
+  }
+  if (quote.redeem || !(b.pointsRequested > 0)) return '';
+  // Would the points cover it if nothing else were holding them?
+  const unrecorded = { ...b, pointsHeld: undefined };
+  if (!redeemFor(unrecorded, balance)) return '';
+  if (!redeemFor(unrecorded, balance, claims.points)) {
+    return `Free laps for these points are already on ${claims.ids.join(', ')}. Do not add them here.`;
+  }
+  return b.status === 'arrived'
+    ? 'Points are free now. If this rider has not ridden yet, tap Undo Arrived, then Arrived, to add free laps.'
+    : '';
+}
+
 function createBookingCard(b) {
   const isWalkin = b.walkin === true;
   const isCompleted = b.status === 'completed';
   const isOpen = b.status === 'confirmed' || b.status === 'arrived';
   const [badgeClass, badgeText] = STATUS_BADGES[b.status] || STATUS_BADGES.confirmed;
-  const balance = balances.get(b.customerUid) || 0;
-  const quote = quoteFor(b, balance, PACKAGES);
+  const balance = balances.get(b.customerUid);
+  const balanceMissing = isOpen && !!b.customerUid && balance === undefined;
+  const claims = isOpen ? claimsFor(b) : { points: 0, ids: [] };
+  const quote = quoteFor(b, balance || 0, PACKAGES, claims.points);
+  const failed = failedBalances.has(b.customerUid);
+  const warning = balanceMissing
+    ? failed ? 'Could not load points. Press Refresh before taking payment.' : 'Loading points…'
+    : [quote.warning, isOpen && lapsNote(b, balance || 0, claims, quote)].filter(Boolean).join(' ');
 
   const card = document.createElement('div');
   card.className = `booking-card${isCompleted ? ' completed' : ''}${isWalkin ? ' walkin' : ''}`;
@@ -532,7 +560,7 @@ function createBookingCard(b) {
       + (b.lapsAdded ? detail('Free laps', `${b.lapsAdded} (${b.pointsRedeemed} points)`) : '')
       + (b.pointsEarned ? detail('Points added', b.pointsEarned) : '');
   } else if (isOpen) {
-    money = (b.customerUid ? detail('Points balance', balance) : '')
+    money = (b.customerUid ? detail('Points balance', balanceMissing ? (failed ? 'Not loaded' : '…') : balance) : '')
       + (quote.laps ? detail('Give free laps', `+${quote.laps} laps, one rider`, 'amount-due') : '')
       + detail('Amount due', `₹${quote.due}`, 'amount-due');
   } else {
@@ -560,7 +588,7 @@ function createBookingCard(b) {
         ${b.phone ? detail('Phone', b.phone) : ''}
         ${money}
       </div>
-      ${isOpen && quote.warning ? `<p class="booking-warning">${escapeHtml(quote.warning)}</p>` : ''}
+      ${isOpen && warning ? `<p class="booking-warning">${escapeHtml(warning)}</p>` : ''}
     </div>
 
     <div class="booking-actions" style="margin-top:14px;">
@@ -579,7 +607,8 @@ function createBookingCard(b) {
   card.querySelectorAll('[data-action]').forEach(btn => {
     btn.addEventListener('click', () => {
       const action = btn.dataset.action;
-      if (action === 'pay') openPayModal(b, quote);
+      if (action === 'pay' && balanceMissing) alert(warning);
+      else if (action === 'pay') openPayModal(b, quote);
       else if (action === 'adjust') openAdjustModal(b);
       else if (action === 'cancel') cancelBooking(b, btn);
       else if (action === 'reinstate') reinstateBooking(b, btn);
@@ -598,9 +627,11 @@ async function setStatus(bookingId, status, btn) {
   try {
     await runTransaction(db, async tx => {
       const ref = doc(db, 'bookings', bookingId);
-      const current = (await tx.get(ref)).data()?.status;
-      if (!MOVES_FROM[status].includes(current)) throw new Error('CHANGED');
-      tx.update(ref, { status });
+      const booking = (await tx.get(ref)).data();
+      if (!MOVES_FROM[status].includes(booking?.status)) throw new Error('CHANGED');
+      const uid = booking.customerUid;
+      if (status !== 'arrived' || !uid) return tx.update(ref, { status });
+      tx.update(ref, { status, pointsHeld: await pointsToHold(tx, { ...booking, bookingId }) });
     });
   } catch (e) {
     console.error(e);
@@ -609,7 +640,20 @@ async function setStatus(bookingId, status, btn) {
       ? 'This booking was changed somewhere else. The list will refresh.'
       : 'Could not save. Refresh and try again.');
   }
-  await loadAllBookings(true);
+}
+
+// The free laps to record on arrival. The customer's other bookings are read in
+// the same transaction, so two devices cannot both hold the same points.
+async function pointsToHold(tx, booking) {
+  const uid = booking.customerUid;
+  const others = allBookings.filter(o =>
+    o.customerUid === uid && o.bookingId !== booking.bookingId && o.date >= todayStr());
+  const [account, ...fresh] = await Promise.all([
+    tx.get(doc(db, 'loyalty', uid)),
+    ...others.map(o => tx.get(doc(db, 'bookings', o.bookingId)))
+  ]);
+  const claims = claimsFor(booking, fresh.map(s => ({ ...s.data(), bookingId: s.id })));
+  return quoteFor(booking, account.data()?.balance || 0, PACKAGES, claims.points).redeem;
 }
 
 // ── CANCEL ───────────────────────────────────
@@ -636,7 +680,6 @@ async function cancelBooking(b, btn) {
       tx.update(ref, { status: 'cancelled' });
       free.forEach(t => tx.delete(doc(db, 'slots', `${b.date}_${t}`)));
     });
-    await loadAllBookings(true);
   } catch (e) {
     console.error(e);
     btn.disabled = false;
@@ -649,6 +692,15 @@ async function reinstateBooking(b, btn) {
   btn.disabled = true;
   try {
     const pkg = Object.values(PACKAGES).find(p => p.name === b.package);
+    const duration = pkg?.duration || 15;
+
+    // Other packages start at other times, so matching slot names is not enough
+    const [slots, blocks] = await Promise.all(['slots', 'blocks'].map(async name => {
+      const snap = await getDocs(query(collection(db, name), where('date', '==', b.date)));
+      return snap.docs.map(d => d.data());
+    }));
+    if (overlapsAny(b.windowSlots || [], duration, slots, blocks)) throw new Error('SLOT_TAKEN');
+
     await runTransaction(db, async tx => {
       const ref = doc(db, 'bookings', b.bookingId);
       if ((await tx.get(ref)).data()?.status !== 'cancelled') throw new Error('CHANGED');
@@ -660,7 +712,7 @@ async function reinstateBooking(b, btn) {
       slotRefs.forEach((r, i) => tx.set(r, {
         date: b.date,
         time: b.windowSlots[i],
-        duration: pkg?.duration || 15,
+        duration,
         package: b.package,
         booked: true
       }));
@@ -675,15 +727,14 @@ async function reinstateBooking(b, btn) {
         ? 'This booking was changed somewhere else. The list will refresh.'
         : 'Could not reinstate. Refresh and try again.');
   }
-  await loadAllBookings(true);
 }
 
 // ── TAKE PAYMENT ─────────────────────────────
 
-let paying = null;  // { bookingId, due }
+let paying = null;  // { booking, due, redeem }
 
 function openPayModal(b, quote) {
-  paying = { bookingId: b.bookingId, due: quote.due, redeem: quote.redeem };
+  paying = { booking: b, due: quote.due, redeem: quote.redeem };
   $('pay-name').textContent = b.name;
   $('pay-bill').textContent = `₹${quote.bill}`;
   $('pay-laps').textContent = quote.laps ? `${quote.laps} laps (${quote.redeem} points)` : 'None';
@@ -710,12 +761,16 @@ function setPayBusy(busy) {
 
 async function pay(method) {
   setPayBusy(true);
+  const { bookingId } = paying.booking;
+  // Another rider may have arrived since this box was opened
+  const latest = allBookings.find(b => b.bookingId === bookingId) || paying.booking;
   try {
     await takePayment(db, {
-      bookingId: paying.bookingId,
+      bookingId,
       method,
       expectedDue: paying.due,
       expectedRedeem: paying.redeem,
+      claimed: claimsFor(latest).points,
       staffUid: auth.currentUser.uid,
       packages: PACKAGES
     });
@@ -732,8 +787,6 @@ async function pay(method) {
       setPayBusy(false);
     }
   }
-  await loadTodayBookings(true);
-  await loadAllBookings(true);
 }
 
 document.querySelectorAll('[data-pay]').forEach(btn => {
@@ -749,7 +802,11 @@ let adjusting = null;  // the booking whose customer is being corrected
 function openAdjustModal(b) {
   adjusting = b;
   $('adjust-name').textContent = b.name;
-  $('adjust-balance').textContent = balances.get(b.customerUid) || 0;
+  $('adjust-balance').textContent = '…';
+  const show = text => { if (adjusting === b) $('adjust-balance').textContent = text; };
+  getDoc(doc(db, 'loyalty', b.customerUid)).then(
+    account => show(account.data()?.balance || 0),
+    e => { console.error(e); show('Not loaded'); });
   $('adjust-points').value = '';
   $('adjust-reason').value = '';
   showAdjustError('');
@@ -782,8 +839,6 @@ $('adjust-submit').addEventListener('click', async () => {
       staffUid: auth.currentUser.uid
     });
     closeAdjustModal();
-    await loadTodayBookings(true);
-    await loadAllBookings(true);
   } catch (e) {
     console.error(e);
     $('adjust-submit').disabled = false;
@@ -798,7 +853,7 @@ $('adjust-cancel').addEventListener('click', closeAdjustModal);
 // ── WALK-IN MODAL ────────────────────────────
 
 $('add-walkin-btn').addEventListener('click', openWalkinModal);
-$('refresh-btn').addEventListener('click', () => refreshDashboard(false));
+$('refresh-btn').addEventListener('click', refreshDashboard);
 $('modal-close').addEventListener('click', closeWalkinModal);
 $('modal-cancel').addEventListener('click', closeWalkinModal);
 
@@ -987,10 +1042,6 @@ $('modal-submit').addEventListener('click', async () => {
     closeWalkinModal();
     $('modal-submit').disabled = false;
     $('modal-submit').innerHTML = '<i class="fa-solid fa-plus"></i> Confirm Walk-in';
-
-    // Refresh lists
-    await loadTodayBookings();
-    await loadAllBookings();
 
   } catch (e) {
     console.error(e);

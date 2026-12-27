@@ -5,9 +5,10 @@
 // ============================================
 
 import { doc, collection, runTransaction } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
-import { REWARD_LAPS, redeemablePoints, pointsForPackage } from './points.js';
+import { REWARD_LAPS, redeemFor, pointsForPackage } from './points.js';
 
-export function quoteFor(booking, balance, packages) {
+// claimed = points other arrived bookings are holding (see redeemFor)
+export function quoteFor(booking, balance, packages, claimed = 0) {
   const pkg = Object.values(packages).find(p => p.name === booking.package);
   const riders = Number(booking.riders);
   const known = !!pkg && Number.isInteger(riders) && riders >= 1 && riders <= 12;
@@ -16,9 +17,7 @@ export function quoteFor(booking, balance, packages) {
   const bill = known ? pkg.price * riders : Number(booking.total) || 0;
   const earnsPoints = known && !!booking.customerUid;
 
-  const asked = Number(booking.pointsRequested) || 0;
-  const reward = earnsPoints ? redeemablePoints(balance) : 0;
-  const redeem = reward && asked >= reward ? reward : 0;
+  const redeem = earnsPoints ? redeemFor(booking, balance, claimed) : 0;
 
   return {
     bill,
@@ -36,7 +35,7 @@ export function quoteFor(booking, balance, packages) {
 
 // One transaction, so a double tap or a second device cannot credit twice.
 // Throws ALREADY_PAID, or AMOUNT_CHANGED if the figures shown are out of date.
-export async function takePayment(db, { bookingId, method, expectedDue, expectedRedeem, staffUid, packages }) {
+export async function takePayment(db, { bookingId, method, expectedDue, expectedRedeem, claimed, staffUid, packages }) {
   await runTransaction(db, async tx => {
     const bookingRef = doc(db, 'bookings', bookingId);
     const booking = (await tx.get(bookingRef)).data();
@@ -45,7 +44,7 @@ export async function takePayment(db, { bookingId, method, expectedDue, expected
     const uid = booking.customerUid;
     const accountRef = uid ? doc(db, 'loyalty', uid) : null;
     const account = uid ? (await tx.get(accountRef)).data() || {} : {};
-    const quote = quoteFor(booking, account.balance || 0, packages);
+    const quote = quoteFor(booking, account.balance || 0, packages, claimed);
     if (quote.due !== expectedDue || quote.redeem !== expectedRedeem) throw new Error('AMOUNT_CHANGED');
 
     const now = new Date().toISOString();

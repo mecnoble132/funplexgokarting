@@ -50,6 +50,30 @@ service cloud.firestore {
       return /databases/$(database)/documents/bookings/$(id);
     }
 
+    // Keep in step with PACKAGES in js/admin.js and js/booking.js. Change a
+    // price there and publish these rules again, or signed-in customers'
+    // payments are refused.
+    function priceList() {
+      return {
+        '10 Laps — Adult Go-Kart': 399,
+        '15 Laps — Adult Go-Kart': 499,
+        '20 Laps — Adult Go-Kart': 599,
+        '25 Laps — Adult Go-Kart': 799,
+        '05 Laps — Two Seater Kart': 549,
+        '10 Laps — Two Seater Kart': 749,
+        '15 Laps — Two Seater Kart': 949
+      };
+    }
+
+    // Points move only when the full list price is recorded as collected.
+    // Keep the points in step with js/points.js
+    function paidInFull(before, after) {
+      return before.package in priceList()
+        && before.riders is int && before.riders >= 1 && before.riders <= 12
+        && after.amountPaid == priceList()[before.package] * before.riders
+        && after.pointsEarned == (before.package == '10 Laps — Adult Go-Kart' ? 50 : 100);
+    }
+
     // The one way a booking becomes 'completed': staff take payment from an
     // arrived booking. Whatever points it records must be matched by the
     // loyalty account written in the same batch (see validAccount).
@@ -70,8 +94,14 @@ service cloud.firestore {
         && after.pointsRedeemed in [0, 500]
         && after.lapsAdded == (after.pointsRedeemed == 500 ? 5 : 0)
         && after.pointsEarned in [0, 50, 100]
+        // Only points the customer asked to use, and no more than were held
+        // for this ride when they arrived
+        && (after.pointsRedeemed == 0
+          || (before.get('pointsRequested', 0) >= after.pointsRedeemed
+            && before.get('pointsHeld', 500) >= after.pointsRedeemed))
         && ((after.pointsRedeemed == 0 && after.pointsEarned == 0)
           || ('customerUid' in before
+            && paidInFull(before, after)
             && getAfter(loyaltyDoc(before.customerUid)).data.get('lastBookingId', '') == id));
     }
 
@@ -133,9 +163,18 @@ service cloud.firestore {
     }
 
     // Staff move a booking between these. Payment goes through isPayment.
+    // pointsHeld records the free laps staff were told to give, and is set only
+    // on arrival
     function isStatusMove() {
-      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
-        && request.resource.data.status in ['confirmed', 'arrived', 'no_show', 'cancelled'];
+      let after = request.resource.data;
+      let changed = after.diff(resource.data).affectedKeys();
+      return changed.hasOnly(['status', 'pointsHeld'])
+        && after.status in ['confirmed', 'arrived', 'no_show', 'cancelled']
+        && (!changed.hasAny(['pointsHeld'])
+          || (changed.hasAny(['status'])
+            && after.status == 'arrived'
+            && after.pointsHeld in [0, 500]
+            && (after.pointsHeld == 0 || resource.data.get('pointsRequested', 0) >= 500)));
     }
 
     // Keep the field list in step with the booking written by js/booking.js
@@ -197,9 +236,10 @@ service cloud.firestore {
     match /bookings/{bookingId} {
       allow get: if isStaff() || ownsBooking();
       allow list: if isStaff() || ownsBooking();
-      // Staff create walk-ins, which start unpaid
+      // Staff create walk-ins, which start unpaid and belong to no customer
       allow create: if (isStaff()
           && request.resource.data.status == 'confirmed'
+          && !('customerUid' in request.resource.data)
           && !('amountPaid' in request.resource.data)
           && !('pointsEarned' in request.resource.data)
           && !('pointsRedeemed' in request.resource.data))

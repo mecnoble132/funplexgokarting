@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test:logic": "node --test logic.test.mjs",
     "test": "firebase emulators:exec --only firestore --project demo-funplex --config ../firebase.json \"node --test firestore.rules.test.mjs\""
   },
   "devDependencies": {
